@@ -1,0 +1,4 @@
+build
+!.vscode/*
+host/logs/
+__pycache__/
