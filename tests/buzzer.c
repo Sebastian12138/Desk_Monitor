@@ -9,7 +9,8 @@
 // The program repeats two tests:
 //   Test A "DC":  pin held HIGH for 1 s. An ACTIVE buzzer beeps; a passive one only clicks.
 //   Test B "PWM": 2.5 kHz square wave for 1 s. A PASSIVE buzzer beeps clearly.
-// If only test B makes a real tone, set BUZZER_IS_PASSIVE to 1 in pins.h.
+// Result on our board: both tests beep, so the buzzer is ACTIVE and desk_monitor.c
+// drives it with a plain gpio_put(). (A passive buzzer would need a PWM tone.)
 
 #include <stdio.h>
 #include "pico/stdlib.h"

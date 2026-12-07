@@ -17,9 +17,8 @@
 #define GREEN_LED_PIN 14 // GP14, physical pin 19. 220 ohm resistor -> LED -> GND.
 #define BUZZER_PIN   16  // GP16, physical pin 21. 1 kohm -> S8050 base. Never drive the buzzer directly.
 
-// Set to 1 if step4_buzzer shows your buzzer only sounds with the PWM (tone) test.
-// Active buzzer (sealed black bottom): 0.  Passive buzzer (green circuit board visible): 1.
-#define BUZZER_IS_PASSIVE 0
+// The buzzer is an ACTIVE buzzer (confirmed with tests/buzzer.c): it sounds whenever
+// GP16 is high, so the firmware only needs gpio_put(), no PWM tone.
 
 // The Pico SDK ADC returns 12-bit values: 0 .. 4095.
 #define ADC_MAX 4095

@@ -1,10 +1,10 @@
-"""Desk Environment Monitor - computer side (Milestone 1 version).
+"""Desk Environment Monitor - computer side (MVP version).
 
 What it does:
   * finds the Pico's USB serial port automatically
   * prints everything the Pico sends
   * saves every DATA line to a CSV file in host/logs/ (with the computer's clock time)
-  * lets you type commands (help, beep, red on, thr 2000, ...) and sends them to the Pico
+  * lets you type commands (help, cal, mute, thr 2000, hot 30, ...) and sends them to the Pico
 
 Run:   python monitor.py            (auto-detect port)
        python monitor.py COM5       (choose a port)
@@ -26,8 +26,8 @@ except ImportError:
     sys.exit("pyserial is missing. Run:  python -m pip install pyserial")
 
 PICO_USB_VENDOR_ID = 0x2E8A  # Raspberry Pi
-CSV_HEADER = ["pc_time", "pico_ms", "light_raw", "temp_raw", "temp_c",
-              "button", "red", "green", "buzzer"]
+CSV_HEADER = ["pc_time", "pico_ms", "light_avg", "temp_raw_avg", "temp_c",
+              "button", "red", "green", "buzzer", "state", "problems"]
 
 
 def find_pico_port():
@@ -69,7 +69,7 @@ def main():
 
     ser = serial.Serial(port, 115200, timeout=1)
     print(f"Connected to {port}. Logging to {log_path}")
-    print("Type a command and press Enter (help, status, beep, red on, auto, thr 2000, quit).")
+    print("Type a command and press Enter (help, status, cal, mute, thr 2000, hot 30, quit).")
 
     stop = threading.Event()
     with open(log_path, "w", newline="") as f:

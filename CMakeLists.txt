@@ -32,6 +32,8 @@ function(add_pico_program name source)
     add_executable(${name} ${source})
     target_include_directories(${name} PRIVATE ${CMAKE_CURRENT_LIST_DIR})
     target_link_libraries(${name} pico_stdlib hardware_adc hardware_pwm m)
+    # Extra compiler warnings for our own source file (not the SDK's files).
+    set_source_files_properties(${source} PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra")
     pico_enable_stdio_usb(${name} 1)
     pico_enable_stdio_uart(${name} 0)
     pico_add_extra_outputs(${name})
