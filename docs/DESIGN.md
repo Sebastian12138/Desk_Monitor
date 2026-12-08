@@ -26,7 +26,7 @@ Each requirement has a number, a measurable target, and how it was checked.
 | R7 | Mute | a short button press during an alert silences the buzzer for 60 s; the red LED stays on; the next new alert is heard again | Verified (single-core build) |
 | R8 | One-button calibration that works in any location | holding the main button 2 s in normal light stores that reading as "normal"; the dark threshold follows from it and the sensitivity level (§4.5). Confirmed by a 400 ms beep and `EVENT,calibrated`. Refused (1 s beep, nothing changed) if the reading is above 3000 | Verified: `light=1559` → `thr=2258` (medium), dark alert 5 s after covering; `cal` at 3101 refused |
 | R14 | Settings survive power-off | normal light, sensitivity, thresholds, hot and cold saved in flash 3 s after the last change, loaded at power-up; a missing or damaged record falls back to the defaults | Verified: `hot 28` → `EVENT,saved` → unplug, replug → `status` shows `hot=28`; `defaults` saved the same way |
-| R15 | User-adjustable sensitivity without a computer | each press of the second button steps low → medium → high (1/2/3 beeps); "dark" starts at 3× / 2× / 1.5× the normal LDR resistance | To test |
+| R15 | User-adjustable sensitivity without a computer | each press of the second button steps low → medium → high (1/2/3 beeps); "dark" starts at 3× / 2× / 1.5× the normal LDR resistance | Verified: after calibrating at 1762, the levels gave thr 2175 / 2841 / 2464 (high / low / medium), matching the formula; high alerted at a reading of 2375; level and calibration survived a power cycle |
 | R9 | Detect a broken temperature sensor | an open or shorted thermistor divider shows `NA` and raises a `sensor` alert | Verified by fault injection: removing the 10 kΩ resistor gave `NA`, then `EVENT,alert,sensor` 5 s later |
 | R10 | Safe command handling | every command gets exactly one `ACK` or `ERR`; an invalid value never changes a setting | Verified: `hot abc`, `cold 40`, `thr abc` each gave `ERR` and kept the old value |
 | R11 | Communication can never delay the alarm | the core running the alarm never waits on USB; if the output queue is full, lines are dropped and counted | By design (two cores, `queue_try_add`). Normal use shows `dropped=0`. Stress test still to do (§9) |
@@ -344,7 +344,7 @@ defaults.
 
 | Queue | Direction | Item | Size |
 |---|---|---|---|
-| `out_queue` | core 0 → core 1 | `line_t { char text[128]; }`: one finished line, printed as it is | 16 items (2 KB) |
+| `out_queue` | core 0 → core 1 | `line_t { char text[192]; }`: one finished line, printed as it is. A longer line ends in `...` instead of being cut silently | 16 items (3 KB) |
 | `cmd_queue` | core 1 → core 0 | `command_t { cmd_kind_t kind; long value; }`: `kind` is one of STATUS, RED, GREEN, AUTO, BEEP, MUTE, CAL, THR, HOT, COLD; `value` is 0/1 for LEDs or the number | 8 items |
 
 ---
@@ -381,7 +381,8 @@ defaults.
 | Red LED light reaches the photoresistor | seen in logs: the alert toggled near the threshold | hysteresis; physical fix: point the LED away | Yes |
 | Computer stops reading the port | `printf` waits up to 0.5 s | only core 1 waits; core 0 keeps alerting, drops lines when `out_queue` is full and counts them (`dropped=`) | Partly: normal use shows `dropped=0`; stress test pending |
 | USB cable unplugged | — | if powered from USB the board turns off; with another power source it keeps alerting locally (text is discarded) | No |
-| Invalid or too-long command | `parse_int`, length limit | `ERR`, setting unchanged | Yes |
+| Invalid or too-long command | `parse_int`, length limit | `ERR`, setting unchanged | Yes (also `default` instead of `defaults` → `ERR unknown command`) |
+| Output line longer than the buffer | `vsnprintf` return value | line ends in `...` | Found in testing: after `status` gained fields it was cut at 128 characters (`leds=auto d`). Buffer raised to 192 |
 | Command flood | 64 characters per loop; `cmd_queue` holds 8 | `ERR busy`, other work keeps running | Not yet |
 | State variable corrupted | `default` case in the state `switch` | forces ALERT (fails loud) | Not testable without a debugger |
 | Loose wire after transport (happened at Milestone 1) | readings stuck or absent; per-part test programs in `tests/` | check wiring before a demo; run the matching test program | Yes (real incident) |
@@ -403,7 +404,7 @@ the fault-injection test (R9) and the dual-core build answering `status` with
 
 Still to do before the final review:
 
-1. Sensitivity button (R15): wire it to GP2, step through the levels, check the beeps and `thr` values against §4.5, and that the level survives a power cycle. Mute on the dual-core build.
+1. Mute (short press during an alert) on the dual-core build.
 2. Stress test the queues: keep the port open without reading (or send commands in a fast loop) and confirm the buzzer pattern stays regular while `dropped=` rises.
 3. Measure the core 0 loop time (toggle a spare GPIO, or record the longest pass).
 4. Compare `temp_c` with a reference thermometer and record the offset.

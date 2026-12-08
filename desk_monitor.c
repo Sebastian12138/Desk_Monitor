@@ -66,8 +66,9 @@
 #define TEMP_MAX_VALID_C  80.0f // treat them as a sensor fault (shown as NA)
 
 // ---------------------------------------------------------------- queues between the cores
-#define LINE_LEN         128    // longest text line core 0 can send
-#define OUT_QUEUE_LEN    16     // lines waiting to be printed (16 x 128 bytes = 2 KB)
+#define LINE_LEN         192    // longest text line core 0 can send. The longest is the status
+                                // reply, up to ~175 characters. (128 cut it off in testing.)
+#define OUT_QUEUE_LEN    16     // lines waiting to be printed (16 x 192 bytes = 3 KB)
 #define CMD_QUEUE_LEN    8      // commands waiting for core 0
 
 // core 0 -> core 1: one finished text line, printed as it is.
@@ -227,8 +228,11 @@ static void send(const char *fmt, ...) {
     line_t line;
     va_list args;
     va_start(args, fmt);
-    vsnprintf(line.text, sizeof line.text, fmt, args);
+    int n = vsnprintf(line.text, sizeof line.text, fmt, args);
     va_end(args);
+    if (n >= (int)sizeof line.text) {            // too long: show that it was cut, never cut silently
+        strcpy(&line.text[sizeof line.text - 4], "...");
+    }
     if (!queue_try_add(&out_queue, &line)) dropped_lines++;
 }
 
