@@ -21,7 +21,10 @@
 // before the alert ends. Hysteresis stops the alert from flickering when a reading
 // sits right at a threshold.
 // Button: short press during an alert = mute the buzzer for 60 s.
-//         long press (2 s) = calibrate: "the light right now is normal".
+//         long press (2 s) = calibrate: "the light right now is normal". The dark
+//         threshold is set where the photoresistor's resistance has doubled, so the
+//         alert is equally sensitive wherever the desk is.
+// Settings are saved in flash 3 s after the last change and loaded at power-up.
 
 #include <math.h>
 #include <stdarg.h>
@@ -32,7 +35,9 @@
 #include "pico/stdio_usb.h"
 #include "pico/multicore.h"
 #include "pico/util/queue.h"
+#include "pico/flash.h"
 #include "hardware/adc.h"
+#include "hardware/flash.h"
 #include "pins.h"
 
 // ---------------------------------------------------------------- timing
@@ -49,9 +54,11 @@
 #define CMD_IDLE_MS      300
 
 // ---------------------------------------------------------------- thresholds
-#define LIGHT_HYST       300    // raw counts: "dark" clears only below threshold - 300
+#define LIGHT_HYST       300    // after "thr N": "dark" clears only below N - 300
 #define TEMP_HYST_C      1.0f   // "hot" clears only below hot - 1 C ("cold": above cold + 1 C)
-#define CAL_MARGIN       800    // calibration: dark threshold = normal light + 800
+#define CAL_DARK_RATIO   2.0f   // calibration: dark when the LDR resistance doubles...
+#define CAL_CLEAR_RATIO  1.5f   // ...and clear again once it is back below 1.5x
+#define CAL_MAX_LIGHT    3500   // a reading above this (LDR > ~59 k) is too dark to be "normal"
 #define TEMP_MIN_VALID_C -20.0f // temperatures outside this range are impossible on a desk:
 #define TEMP_MAX_VALID_C  80.0f // treat them as a sensor fault (shown as NA)
 
@@ -68,7 +75,7 @@ typedef struct {
 // core 1 -> core 0: a command that is already spelled correctly and in range.
 typedef enum {
     CMD_STATUS, CMD_RED, CMD_GREEN, CMD_AUTO, CMD_BEEP, CMD_MUTE,
-    CMD_CAL, CMD_THR, CMD_HOT, CMD_COLD
+    CMD_CAL, CMD_THR, CMD_HOT, CMD_COLD, CMD_DEFAULTS
 } cmd_kind_t;
 
 typedef struct {
@@ -136,10 +143,14 @@ static moving_avg_t light_filter, temp_filter;
 typedef enum { STATE_NORMAL, STATE_PENDING, STATE_ALERT, STATE_RECOVERING } alert_state_t;
 static const char *STATE_NAME[] = {"NORMAL", "PENDING", "ALERT", "RECOVERING"};
 
-// Settings: changed by commands or by calibration.
-static uint16_t dark_threshold = 2500;   // light average above this = dark (bigger raw = darker)
-static int hot_c  = 30;                  // temperature above this = too hot
-static int cold_c = 18;                  // temperature below this = too cold
+// Settings: changed by commands or by calibration, saved in flash.
+#define DEFAULT_DARK_THRESHOLD 2500
+#define DEFAULT_HOT_C          30
+#define DEFAULT_COLD_C         18
+static uint16_t dark_threshold = DEFAULT_DARK_THRESHOLD;          // light above this = dark (bigger raw = darker)
+static uint16_t dark_clear = DEFAULT_DARK_THRESHOLD - LIGHT_HYST; // "dark" ends below this
+static int hot_c  = DEFAULT_HOT_C;       // temperature above this = too hot
+static int cold_c = DEFAULT_COLD_C;      // temperature below this = too cold
 
 // Latest filtered readings.
 static uint16_t light_avg = 0;
@@ -178,6 +189,65 @@ static void send(const char *fmt, ...) {
     if (!queue_try_add(&out_queue, &line)) dropped_lines++;
 }
 
+// ---------------------------------------------------------------- saved settings
+// The settings live in the last 4 KB sector of the 4 MB flash. The program uses
+// only the first ~100 KB, so the settings survive power-off and reflashing.
+#define SETTINGS_OFFSET  (PICO_FLASH_SIZE_BYTES - FLASH_SECTOR_SIZE)
+#define SETTINGS_MAGIC   0x44534B31u    // "DSK1" marks a saved record; erased flash reads 0xFFFFFFFF
+#define SAVE_DELAY_MS    3000           // save 3 s after the LAST change, not on every change
+
+typedef struct {
+    uint32_t magic;
+    uint16_t dark_threshold;
+    uint16_t dark_clear;
+    int16_t hot_c;
+    int16_t cold_c;
+} saved_settings_t;
+
+static bool save_pending = false;
+static absolute_time_t save_at;
+
+// Call after any setting changes. Waiting for a quiet moment means five quick
+// changes cost one flash erase, not five (each sector lasts ~100,000 erases).
+static void settings_changed(void) {
+    save_pending = true;
+    save_at = make_timeout_time_ms(SAVE_DELAY_MS);
+}
+
+// At power-up: use the saved settings, but only if they pass the same checks as
+// typed commands. Never trust stored data blindly.
+static void load_settings(void) {
+    const saved_settings_t *s = (const saved_settings_t *)(XIP_BASE + SETTINGS_OFFSET);
+    if (s->magic != SETTINGS_MAGIC) return;              // nothing saved yet: keep the defaults
+    if (s->dark_threshold < 100 || s->dark_threshold > 4000 || s->dark_clear >= s->dark_threshold ||
+        s->hot_c < 15 || s->hot_c > 50 || s->cold_c < 0 || s->cold_c > 35 ||
+        s->cold_c >= s->hot_c - 2) return;               // damaged record: keep the defaults
+    dark_threshold = s->dark_threshold;
+    dark_clear = s->dark_clear;
+    hot_c = s->hot_c;
+    cold_c = s->cold_c;
+}
+
+// Runs inside flash_safe_execute: interrupts are off and core 1 is paused, because
+// nothing may read the flash (where the program lives) while it is being written.
+static void write_settings_sector(void *page) {
+    flash_range_erase(SETTINGS_OFFSET, FLASH_SECTOR_SIZE);
+    flash_range_program(SETTINGS_OFFSET, (const uint8_t *)page, FLASH_PAGE_SIZE);
+}
+
+// Takes about 50 ms (the erase). Core 0 and core 1 both pause for that time;
+// the outputs keep their last value.
+static void save_settings(void) {
+    static uint8_t page[FLASH_PAGE_SIZE];               // flash is written in 256-byte pages
+    saved_settings_t s = {SETTINGS_MAGIC, dark_threshold, dark_clear,
+                          (int16_t)hot_c, (int16_t)cold_c};
+    memset(page, 0xFF, sizeof page);
+    memcpy(page, &s, sizeof s);
+    int rc = flash_safe_execute(write_settings_sector, page, 100);
+    if (rc == PICO_OK) send("EVENT,saved");
+    else send("EVENT,save_failed,%d", rc);
+}
+
 // ---------------------------------------------------------------- alert logic
 // Each problem turns ON at its threshold, but only turns OFF after the reading
 // moves back past the threshold by the hysteresis amount. A reading that wobbles
@@ -185,7 +255,7 @@ static void send(const char *fmt, ...) {
 // therefore cannot switch the problem on and off.
 static void update_problems(void) {
     if (!dark && light_avg > dark_threshold) dark = true;
-    else if (dark && light_avg < dark_threshold - LIGHT_HYST) dark = false;
+    else if (dark && light_avg < dark_clear) dark = false;
 
     temp_fault = isnan(temp_c);          // thermistor wire missing or shorted
     if (temp_fault) {
@@ -257,12 +327,27 @@ static void update_state(absolute_time_t now) {
     }
 }
 
-// Long press or the "cal" command: the light right now counts as normal,
-// so "dark" starts CAL_MARGIN counts above it.
-static void calibrate(void) {
-    int thr = light_avg + CAL_MARGIN;
-    if (thr > 4000) thr = 4000;
-    dark_threshold = (uint16_t)thr;
+// Reading at which the LDR resistance is k times what it is at reading base_raw.
+// The divider gives u = raw/4096 = R/(R + 10k). Putting R = k*R0 into it, with
+// R0 = 10k*u0/(1 - u0) from the base reading, gives u = k*u0 / (1 + (k-1)*u0).
+// (The 10k cancels out.)
+static uint16_t raw_at_ratio(uint16_t base_raw, float k) {
+    float u0 = base_raw / (float)(ADC_MAX + 1);
+    float u = k * u0 / (1.0f + (k - 1.0f) * u0);
+    return (uint16_t)(u * (ADC_MAX + 1));
+}
+
+// Long press or the "cal" command: the light right now counts as normal.
+// "Dark" = the LDR resistance has doubled, which is the same relative drop in
+// light wherever the desk is. A fixed offset (the old "+800") was not: in a dim
+// room it needed a much bigger drop, because the divider is not linear.
+// Returns false (and changes nothing) if it is already too dark to be "normal".
+static bool calibrate(void) {
+    if (light_avg > CAL_MAX_LIGHT) return false;
+    dark_threshold = raw_at_ratio(light_avg, CAL_DARK_RATIO);
+    dark_clear = raw_at_ratio(light_avg, CAL_CLEAR_RATIO);
+    settings_changed();
+    return true;
 }
 
 // Carry out one command from core 1. Spelling and number ranges were already
@@ -271,9 +356,10 @@ static void calibrate(void) {
 static void apply_command(const command_t *cmd) {
     switch (cmd->kind) {
     case CMD_STATUS:
-        send("ACK status state=%s problems=%s thr=%u hot=%d cold=%d muted=%d leds=%s dropped=%lu",
-             STATE_NAME[state], problem_text(), dark_threshold, hot_c, cold_c, is_muted(),
-             auto_mode ? "auto" : "manual", (unsigned long)dropped_lines);
+        send("ACK status state=%s problems=%s light=%u thr=%u clear=%u hot=%d cold=%d muted=%d"
+             " leds=%s dropped=%lu",
+             STATE_NAME[state], problem_text(), light_avg, dark_threshold, dark_clear, hot_c,
+             cold_c, is_muted(), auto_mode ? "auto" : "manual", (unsigned long)dropped_lines);
         break;
     case CMD_RED:
     case CMD_GREEN:
@@ -295,16 +381,30 @@ static void apply_command(const command_t *cmd) {
         send("ACK mute 60s");
         break;
     case CMD_CAL:
-        calibrate();
-        send("ACK cal thr=%u", dark_threshold);
+        if (calibrate()) {
+            send("ACK cal light=%u thr=%u clear=%u", light_avg, dark_threshold, dark_clear);
+        } else {
+            send("ERR cal: too dark to count as normal (light=%u, max %d)", light_avg, CAL_MAX_LIGHT);
+        }
         break;
     case CMD_THR:
         dark_threshold = (uint16_t)cmd->value;
-        send("ACK thr %u", dark_threshold);
+        dark_clear = (uint16_t)(cmd->value > LIGHT_HYST ? cmd->value - LIGHT_HYST : 0);
+        settings_changed();
+        send("ACK thr %u clear=%u", dark_threshold, dark_clear);
+        break;
+    case CMD_DEFAULTS:
+        dark_threshold = DEFAULT_DARK_THRESHOLD;
+        dark_clear = DEFAULT_DARK_THRESHOLD - LIGHT_HYST;
+        hot_c = DEFAULT_HOT_C;
+        cold_c = DEFAULT_COLD_C;
+        settings_changed();
+        send("ACK defaults thr=%u hot=%d cold=%d", dark_threshold, hot_c, cold_c);
         break;
     case CMD_HOT:
         if (cmd->value > cold_c + 2) {
             hot_c = (int)cmd->value;
+            settings_changed();
             send("ACK hot %d", hot_c);
         } else {
             send("ERR hot must be above cold + 2 (cold is %d)", cold_c);
@@ -313,6 +413,7 @@ static void apply_command(const command_t *cmd) {
     case CMD_COLD:
         if (cmd->value < hot_c - 2) {
             cold_c = (int)cmd->value;
+            settings_changed();
             send("ACK cold %d", cold_c);
         } else {
             send("ERR cold must be below hot - 2 (hot is %d)", hot_c);
@@ -331,7 +432,7 @@ static void apply_command(const command_t *cmd) {
 
 static void print_help(void) {
     printf("# commands: help | status | red on|off | green on|off | auto | beep | mute | cal"
-           " | thr <100-4000> | hot <15-50> | cold <0-35>\n");
+           " | thr <100-4000> | hot <15-50> | cold <0-35> | defaults\n");
 }
 
 // Turn text into a whole number. True only if the whole text is a number
@@ -373,6 +474,8 @@ static void parse_command(char *line) {
         cmd.kind = CMD_MUTE;
     } else if (strcmp(word, "cal") == 0) {
         cmd.kind = CMD_CAL;
+    } else if (strcmp(word, "defaults") == 0) {
+        cmd.kind = CMD_DEFAULTS;
     } else if (strcmp(word, "thr") == 0) {
         if (!parse_int(arg, 100, 4000, &cmd.value)) {
             printf("ERR thr needs a number 100-4000\n");  // Bad value: keep the old setting.
@@ -436,6 +539,10 @@ static void poll_usb_input(void) {
 }
 
 static void core1_main(void) {
+    // Let core 0 pause this core while it writes the flash (see save_settings).
+    // Core 0 saves at the earliest 3 s after start, long after this has run.
+    flash_safe_execute_core_init();
+
     bool banner_sent = false;
     line_t line;
     while (true) {
@@ -481,6 +588,8 @@ int main(void) {
         gpio_put(outputs[i], 0);
     }
 
+    load_settings();                       // saved thresholds, or the defaults
+
     // The queues must exist before core 1 starts using them.
     queue_init(&out_queue, sizeof(line_t), OUT_QUEUE_LEN);
     queue_init(&cmd_queue, sizeof(command_t), CMD_QUEUE_LEN);
@@ -521,15 +630,25 @@ int main(void) {
         if (button_down && !long_press_done &&
             absolute_time_diff_us(pressed_at, now) >= LONG_PRESS_MS * 1000) {
             long_press_done = true;                    // fires once, while still held
-            calibrate();
-            beep(400);
-            send("EVENT,calibrated,thr=%u", dark_threshold);
+            if (calibrate()) {
+                beep(400);
+                send("EVENT,calibrated,light=%u,thr=%u", light_avg, dark_threshold);
+            } else {
+                beep(1000);                            // long beep: refused, nothing changed
+                send("EVENT,cal_rejected,light=%u", light_avg);
+            }
         }
 
         // 2) Commands that core 1 has checked and passed on.
         command_t cmd;
         while (queue_try_remove(&cmd_queue, &cmd)) {
             apply_command(&cmd);
+        }
+
+        // 2b) Save the settings once they have stopped changing for 3 s.
+        if (save_pending && time_reached(save_at)) {
+            save_pending = false;
+            save_settings();
         }
 
         // 3) Sensors -> filter -> problems -> state machine, every SAMPLE_PERIOD_MS.

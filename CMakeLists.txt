@@ -41,7 +41,7 @@ endfunction()
 
 # Main program (the VS Code "Run" button flashes this one, because it has the project's name)
 add_pico_program(desk_monitor desk_monitor.c)
-target_link_libraries(desk_monitor pico_multicore)   # second core + queues
+target_link_libraries(desk_monitor pico_multicore pico_flash hardware_flash)  # second core, queues, saved settings
 
 # Hardware test programs: one part each, used while wiring and debugging
 add_pico_program(light       tests/light.c)

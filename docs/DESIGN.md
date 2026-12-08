@@ -21,10 +21,11 @@ Each requirement has a number, a measurable target, and how it was checked.
 | R2 | Report to the computer at a fixed rate | one `DATA` line every 500 ms | Verified (logs) |
 | R3 | Ignore short problems (dwell) | an alert starts only if a problem lasts ≥ 5 s; a shorter one causes no alert | Verified: brief shading gave PENDING → NORMAL, no alert; dark, hot and sensor faults alerted 5 s after starting |
 | R4 | End alerts cleanly | an alert ends only after the problem has been gone for ≥ 3 s | Verified: RECOVERING → `EVENT,clear` 3.0 s later; a reading that came back during RECOVERING returned to ALERT without a new alert |
-| R5 | No flicker at a threshold (hysteresis) | "dark" clears only below threshold − 300 counts; "hot"/"cold" clear 1 °C inside the limit | Verified: the red LED shining on the photoresistor no longer toggles the alert |
+| R5 | No flicker at a threshold (hysteresis) | "dark" clears only at a lower "clear" level (after calibration: where the LDR resistance is back to 1.5× normal; after `thr N`: N − 300); "hot"/"cold" clear 1 °C inside the limit | Verified with the fixed 300-count band: the red LED shining on the photoresistor no longer toggles the alert. Ratio band: to retest |
 | R6 | Visible and audible alert | ALERT: red LED on, buzzer 200 ms in every 1 s. NORMAL: green LED on. PENDING: green blinks at 2 Hz | Verified |
 | R7 | Mute | a short button press during an alert silences the buzzer for 60 s; the red LED stays on; the next new alert is heard again | Verified (single-core build) |
-| R8 | One-button calibration | holding the button 2 s sets the dark threshold to current light + 800 (max 4000), confirmed by a 400 ms beep and `EVENT,calibrated` | Verified: `thr=2503` from a light reading of about 1700 |
+| R8 | One-button calibration that works in any location | holding the button 2 s in normal light sets "dark" at the reading where the LDR resistance has doubled (§4.5), confirmed by a 400 ms beep and `EVENT,calibrated`. Refused (1 s beep, nothing changed) if the reading is above 3500 | Old "+800" version verified (`thr=2503` from a reading of 1703). Ratio version: to retest |
+| R14 | Settings survive power-off | thresholds saved in flash 3 s after the last change, loaded at power-up; a missing or damaged record falls back to the defaults | To test: change `hot`, unplug, replug, `status` |
 | R9 | Detect a broken temperature sensor | an open or shorted thermistor divider shows `NA` and raises a `sensor` alert | Verified by fault injection: removing the 10 kΩ resistor gave `NA`, then `EVENT,alert,sensor` 5 s later |
 | R10 | Safe command handling | every command gets exactly one `ACK` or `ERR`; an invalid value never changes a setting | Verified: `hot abc`, `cold 40`, `thr abc` each gave `ERR` and kept the old value |
 | R11 | Communication can never delay the alarm | the core running the alarm never waits on USB; if the output queue is full, lines are dropped and counted | By design (two cores, `queue_try_add`). Normal use shows `dropped=0`. Stress test still to do (§9) |
@@ -194,6 +195,40 @@ about 460–3740. Anything outside counts as a sensor fault (§8).
 
 GPIO total ≈ 14 mA, well under the ~100 mA shared GPIO budget.
 
+### 4.5 Light calibration: why a ratio, not a fixed offset
+
+The instructor pointed out that a product cannot ship with one threshold, because the
+right value depends on where the desk is. Calibration answers that ("this light is
+normal here"), but the first version set the threshold at *normal + 800 counts*, and
+the divider is not linear: the same 800 counts means a different change in light at
+different starting points. Converting counts to LDR resistance
+(R = 10 kΩ · u / (1 − u), u = raw / 4096):
+
+| Normal reading | R (normal) | +800 threshold | R at threshold | Resistance ratio |
+|---|---|---|---|---|
+| 800 (bright window) | 2.4 kΩ | 1600 | 6.4 kΩ | 2.6× |
+| 1640 (this desk) | 6.7 kΩ | 2440 | 14.7 kΩ | 2.2× |
+| 2800 (dim corner) | 21.6 kΩ | 3600 | 72.6 kΩ | 3.4× |
+| 3300 (dim room) | 41.5 kΩ | 4000 (cap) | 417 kΩ | 10× |
+
+An LDR's resistance follows roughly R ∝ lux^−γ with γ ≈ 0.5–0.8, so a 2.2× ratio is
+about a 3× drop in light, while 3.4× is about a 6× drop: in a dim room the device was
+much less sensitive. Calibration therefore now fixes the **ratio**: "dark" starts at
+the reading where R = 2 × R_normal, and clears below R = 1.5 × R_normal. Putting
+R = k · R0 into the divider equation gives the reading directly:
+
+  u_k = k · u0 / (1 + (k − 1) · u0)      (the 10 kΩ cancels out)
+
+For this desk (1640): threshold 2342, clear 2049, a band of 293 counts, close to the
+300 used before. Calibration is refused above 3500 counts (R ≈ 59 kΩ): the room is
+already dark, so that light cannot be the "normal" reference.
+
+This makes the alert mean "much darker than normal **for this spot**". The other
+question, "is there enough light to read?" (guidelines: about 300–500 lux), needs
+absolute units. That would need the LDR calibrated in lux (for example against a phone
+light-meter app at a few levels, fitting γ) or a digital lux sensor; it is planned
+future work, not part of the MVP.
+
 ---
 
 ## 5. Alert state machine
@@ -238,7 +273,9 @@ returns them to the rules above. The buzzer always follows the rules.
 | `EVENT,clear` | — | RECOVERING → NORMAL |
 | `EVENT,mute` | — | short press during ALERT or RECOVERING |
 | `EVENT,button` | — | short press otherwise |
-| `EVENT,calibrated,thr=<n>` | new dark threshold | long press (2 s) |
+| `EVENT,calibrated,light=<n>,thr=<n>` | the reading used and the new dark threshold | long press (2 s) |
+| `EVENT,cal_rejected,light=<n>` | too dark to calibrate, nothing changed | long press with reading > 3500 |
+| `EVENT,saved` / `EVENT,save_failed,<code>` | settings written to flash (or not) | 3 s after the last settings change |
 | `ACK <command> ...` | confirms a command and shows the new value | after a valid command |
 | `ERR <reason>` | the setting was **not** changed | after an invalid command |
 
@@ -247,20 +284,31 @@ returns them to the rules above. The buzzer always follows the rules.
 | Command | Argument | Effect | Reply |
 |---|---|---|---|
 | `help` | — | print the command list | `# commands: ...`, `ACK help` |
-| `status` | — | report state and settings | `ACK status state= problems= thr= hot= cold= muted= leds= dropped=` |
+| `status` | — | report state and settings | `ACK status state= problems= light= thr= clear= hot= cold= muted= leds= dropped=` |
 | `red` / `green` | `on` or `off` | set the LED, switch LEDs to manual | `ACK red on (manual mode)` |
 | `auto` | — | LEDs follow the state machine again | `ACK auto` |
 | `beep` | — | 300 ms beep | `ACK beep` |
 | `mute` | — | mute the alert buzzer for 60 s | `ACK mute 60s` |
-| `cal` | — | same as a long press | `ACK cal thr=<n>` |
-| `thr` | 100–4000 | dark threshold (raw counts) | `ACK thr <n>` or `ERR thr needs a number 100-4000` |
+| `cal` | — | same as a long press | `ACK cal light= thr= clear=` or `ERR cal: too dark ...` |
+| `thr` | 100–4000 | dark threshold (raw counts); clear level = thr − 300 | `ACK thr <n> clear=<n>` or `ERR thr needs a number 100-4000` |
+| `defaults` | — | thr 2500, hot 30, cold 18 (and saved) | `ACK defaults thr=2500 hot=30 cold=18` |
 | `hot` | 15–50, and > cold + 2 | hot limit (°C) | `ACK hot <n>` or `ERR ...` |
 | `cold` | 0–35, and < hot − 2 | cold limit (°C) | `ACK cold <n>` or `ERR ...` |
 | anything else | | | `ERR unknown command '<word>' (type help)` |
 | longer than 48 characters | | whole line dropped | `ERR command too long` |
 | 8 commands already waiting on core 0 | | command dropped | `ERR busy, try again` |
 
-Settings live in RAM, so they return to the defaults (thr 2500, hot 30, cold 18) after a reset.
+`thr`, `hot`, `cold`, `cal`, `defaults` and the long press change the settings; they are
+saved in flash 3 s after the last change (`EVENT,saved`) and loaded at power-up.
+
+### 6.4 Saved settings record
+
+The last 4 KB flash sector (offset 4 MB − 4 KB; the program ends at about 92 KB) holds
+one record: `magic` (`0x44534B31`, "DSK1"), `dark_threshold`, `dark_clear` (uint16),
+`hot_c`, `cold_c` (int16). At power-up the record is used only if the magic matches
+and every value passes the same range checks as a typed command; otherwise the
+defaults are kept. Erased flash reads `0xFF...`, so a new board simply starts with the
+defaults.
 
 ### 6.3 Between the cores
 
@@ -288,6 +336,8 @@ Settings live in RAM, so they return to the defaults (thr 2500, hot 30, cold 18)
 | Mute | 60 s | `MUTE_MS` | time to fix the problem |
 | Command end by pause | 300 ms | `CMD_IDLE_MS` | VS Code Serial Monitor sends no line ending by default |
 | USB write timeout (core 1) | up to 500 ms | SDK `PICO_STDIO_USB_STDOUT_TIMEOUT_US` | the reason USB is on its own core |
+| Save delay | 3 s after the last settings change | `SAVE_DELAY_MS` | several quick changes cost one flash erase |
+| Flash save pause | ~50 ms typical (sector erase), both cores | `flash_safe_execute` | nothing may read flash while it is written; happens only after a settings change. Not yet measured |
 
 ---
 
@@ -306,7 +356,11 @@ Settings live in RAM, so they return to the defaults (thr 2500, hot 30, cold 18)
 | State variable corrupted | `default` case in the state `switch` | forces ALERT (fails loud) | Not testable without a debugger |
 | Loose wire after transport (happened at Milestone 1) | readings stuck or absent; per-part test programs in `tests/` | check wiring before a demo; run the matching test program | Yes (real incident) |
 | Board stuck in BOOTSEL (no COM port, an "RP2350" drive appears) | no serial port | no program is running: reflash with picotool | Yes (real incident) |
-| Power loss / reset | — | settings return to defaults | Known limitation; future: save settings in flash |
+| Power loss / reset | — | settings reload from flash | To test (R14) |
+| Calibrating while it is dark | reading > 3500 at calibration | refuse: 1 s beep, `EVENT,cal_rejected`, settings unchanged | To test |
+| Saved record missing or damaged | magic number and range checks at power-up | use the defaults | New board: yes (starts with defaults). Damaged record: not tested |
+| Flash wear | — | save only 3 s after the last change; a sector lasts ~100,000 erases, so 50 changes a day is over 5 years | By design |
+| Power lost during a save | magic or ranges fail at next power-up | defaults | Not tested |
 | Firmware hang | — | none yet | Future: hardware watchdog |
 
 ---
@@ -319,7 +373,7 @@ the fault-injection test (R9) and the dual-core build answering `status` with
 
 Still to do before the final review:
 
-1. Dual-core build: repeat the alert, mute and calibration tests (done on the single-core build).
+1. Dual-core build: repeat the alert, mute and calibration tests (done on the single-core build), including the new ratio calibration, the refusal above 3500, and settings surviving a power cycle.
 2. Stress test the queues: keep the port open without reading (or send commands in a fast loop) and confirm the buzzer pattern stays regular while `dropped=` rises.
 3. Measure the core 0 loop time (toggle a spare GPIO, or record the longest pass).
 4. Compare `temp_c` with a reference thermometer and record the offset.
