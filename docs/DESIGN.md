@@ -23,7 +23,7 @@ Each requirement has a number, a measurable target, and how it was checked.
 | R4 | End alerts cleanly | an alert ends only after the problem has been gone for ≥ 3 s | Verified: RECOVERING → `EVENT,clear` 3.0 s later; a reading that came back during RECOVERING returned to ALERT without a new alert |
 | R5 | No flicker at a threshold (hysteresis) | "dark" clears only at a lower "clear" level (after calibration: where the LDR resistance is back to 1.5× normal; after `thr N`: N − 300); "hot"/"cold" clear 1 °C inside the limit | Verified with the fixed 300-count band: the red LED shining on the photoresistor no longer toggles the alert. Ratio band: to retest |
 | R6 | Visible and audible alert | ALERT: red LED on, buzzer 200 ms in every 1 s. NORMAL: green LED on. PENDING: green blinks at 2 Hz | Verified |
-| R7 | Mute | a short button press during an alert silences the buzzer for 60 s; the red LED stays on; the next new alert is heard again | Verified (single-core build) |
+| R7 | Mute | a short button press during an alert silences the buzzer for 60 s; the red LED stays on; the next new alert is heard again | Verified on both builds: during an alert a short press gave `EVENT,mute`, the buzzer stopped and the red LED stayed on |
 | R8 | One-button calibration that works in any location | holding the main button 2 s in normal light stores that reading as "normal"; the dark threshold follows from it and the sensitivity level (§4.5). Confirmed by a 400 ms beep and `EVENT,calibrated`. Refused (1 s beep, nothing changed) if the reading is above 3000 | Verified: `light=1559` → `thr=2258` (medium), dark alert 5 s after covering; `cal` at 3101 refused |
 | R14 | Settings survive power-off | normal light, sensitivity, thresholds, hot and cold saved in flash 3 s after the last change, loaded at power-up; a missing or damaged record falls back to the defaults | Verified: `hot 28` → `EVENT,saved` → unplug, replug → `status` shows `hot=28`; `defaults` saved the same way |
 | R15 | User-adjustable sensitivity without a computer | each press of the second button steps low → medium → high (1/2/3 beeps); "dark" starts at 3× / 2× / 1.5× the normal LDR resistance | Verified: after calibrating at 1762, the levels gave thr 2175 / 2841 / 2464 (high / low / medium), matching the formula; high alerted at a reading of 2375; level and calibration survived a power cycle |
@@ -382,7 +382,7 @@ defaults.
 | Computer stops reading the port | `printf` waits up to 0.5 s | only core 1 waits; core 0 keeps alerting, drops lines when `out_queue` is full and counts them (`dropped=`) | Partly: normal use shows `dropped=0`; stress test pending |
 | USB cable unplugged | — | if powered from USB the board turns off; with another power source it keeps alerting locally (text is discarded) | No |
 | Invalid or too-long command | `parse_int`, length limit | `ERR`, setting unchanged | Yes (also `default` instead of `defaults` → `ERR unknown command`) |
-| Output line longer than the buffer | `vsnprintf` return value | line ends in `...` | Found in testing: after `status` gained fields it was cut at 128 characters (`leds=auto d`). Buffer raised to 192 |
+| Output line longer than the buffer | `vsnprintf` return value | line ends in `...` | Found in testing: after `status` gained fields it was cut at 128 characters (`leds=auto d`). Buffer raised to 192; the full status line now prints |
 | Command flood | 64 characters per loop; `cmd_queue` holds 8 | `ERR busy`, other work keeps running | Not yet |
 | State variable corrupted | `default` case in the state `switch` | forces ALERT (fails loud) | Not testable without a debugger |
 | Loose wire after transport (happened at Milestone 1) | readings stuck or absent; per-part test programs in `tests/` | check wiring before a demo; run the matching test program | Yes (real incident) |
@@ -404,10 +404,9 @@ the fault-injection test (R9) and the dual-core build answering `status` with
 
 Still to do before the final review:
 
-1. Mute (short press during an alert) on the dual-core build.
-2. Stress test the queues: keep the port open without reading (or send commands in a fast loop) and confirm the buzzer pattern stays regular while `dropped=` rises.
-3. Measure the core 0 loop time (toggle a spare GPIO, or record the longest pass).
-4. Compare `temp_c` with a reference thermometer and record the offset.
+1. Stress test the queues: keep the port open without reading (or send commands in a fast loop) and confirm the buzzer pattern stays regular while `dropped=` rises.
+2. Measure the core 0 loop time (toggle a spare GPIO, or record the longest pass).
+3. Compare `temp_c` with a reference thermometer and record the offset.
 
 ---
 
