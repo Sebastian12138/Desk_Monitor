@@ -10,7 +10,8 @@
 #define TEMP_PIN     27  // GP27 = ADC1, physical pin 32. NTC thermistor divider.
 
 // ---- Digital input ----
-#define BUTTON_PIN    3  // GP3, physical pin 5. Button to GND, internal pull-up.
+#define BUTTON_PIN    3  // GP3, physical pin 5. Main button to GND, internal pull-up.
+#define SENS_BUTTON_PIN 2 // GP2, physical pin 4. Sensitivity button to GND (physical pin 3 is GND), internal pull-up.
 
 // ---- Digital outputs ----
 #define RED_LED_PIN  15  // GP15, physical pin 20. 220 ohm resistor -> LED -> GND.

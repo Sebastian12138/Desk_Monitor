@@ -24,8 +24,9 @@ Each requirement has a number, a measurable target, and how it was checked.
 | R5 | No flicker at a threshold (hysteresis) | "dark" clears only at a lower "clear" level (after calibration: where the LDR resistance is back to 1.5× normal; after `thr N`: N − 300); "hot"/"cold" clear 1 °C inside the limit | Verified with the fixed 300-count band: the red LED shining on the photoresistor no longer toggles the alert. Ratio band: to retest |
 | R6 | Visible and audible alert | ALERT: red LED on, buzzer 200 ms in every 1 s. NORMAL: green LED on. PENDING: green blinks at 2 Hz | Verified |
 | R7 | Mute | a short button press during an alert silences the buzzer for 60 s; the red LED stays on; the next new alert is heard again | Verified (single-core build) |
-| R8 | One-button calibration that works in any location | holding the button 2 s in normal light sets "dark" at the reading where the LDR resistance has doubled (§4.5), confirmed by a 400 ms beep and `EVENT,calibrated`. Refused (1 s beep, nothing changed) if the reading is above 3000 | Old "+800" version verified (`thr=2503` from a reading of 1703). Ratio version: to retest |
-| R14 | Settings survive power-off | thresholds saved in flash 3 s after the last change, loaded at power-up; a missing or damaged record falls back to the defaults | Verified: `hot 28` → `EVENT,saved` → unplug, replug → `status` shows `hot=28`; `defaults` saved the same way |
+| R8 | One-button calibration that works in any location | holding the main button 2 s in normal light stores that reading as "normal"; the dark threshold follows from it and the sensitivity level (§4.5). Confirmed by a 400 ms beep and `EVENT,calibrated`. Refused (1 s beep, nothing changed) if the reading is above 3000 | Verified: `light=1559` → `thr=2258` (medium), dark alert 5 s after covering; `cal` at 3101 refused |
+| R14 | Settings survive power-off | normal light, sensitivity, thresholds, hot and cold saved in flash 3 s after the last change, loaded at power-up; a missing or damaged record falls back to the defaults | Verified: `hot 28` → `EVENT,saved` → unplug, replug → `status` shows `hot=28`; `defaults` saved the same way |
+| R15 | User-adjustable sensitivity without a computer | each press of the second button steps low → medium → high (1/2/3 beeps); "dark" starts at 3× / 2× / 1.5× the normal LDR resistance | To test |
 | R9 | Detect a broken temperature sensor | an open or shorted thermistor divider shows `NA` and raises a `sensor` alert | Verified by fault injection: removing the 10 kΩ resistor gave `NA`, then `EVENT,alert,sensor` 5 s later |
 | R10 | Safe command handling | every command gets exactly one `ACK` or `ERR`; an invalid value never changes a setting | Verified: `hot abc`, `cold 40`, `thr abc` each gave `ERR` and kept the old value |
 | R11 | Communication can never delay the alarm | the core running the alarm never waits on USB; if the output queue is full, lines are dropped and counted | By design (two cores, `queue_try_add`). Normal use shows `dropped=0`. Stress test still to do (§9) |
@@ -40,7 +41,8 @@ Each requirement has a number, a measurable target, and how it was checked.
 |---|---|---|
 | Photoresistor (LDR) | GP28 / ADC2 | voltage divider with 10 kΩ, powered from 3V3(OUT). Larger reading = darker |
 | NTC thermistor, 10 kΩ at 25 °C, B = 3950 | GP27 / ADC1 | voltage divider with 10 kΩ, powered from 3V3(OUT). Larger reading = colder |
-| Push button | GP3 | to GND, internal pull-up (pressed = 0) |
+| Main button | GP3 | to GND, internal pull-up (pressed = 0) |
+| Sensitivity button | GP2 | to GND (physical pin 3 next to it is GND), internal pull-up |
 | Red LED | GP15 | 220 Ω → LED → GND |
 | Green LED | GP14 | 220 Ω → LED → GND |
 | Active buzzer | GP16 | 1 kΩ → S8050 NPN base; buzzer on the collector side |
@@ -220,11 +222,33 @@ R = k · R0 into the divider equation gives the reading directly:
   u_k = k · u0 / (1 + (k − 1) · u0)      (the 10 kΩ cancels out)
 
 For this desk (1640): threshold 2342, clear 2049, a band of 293 counts, close to the
-300 used before. Calibration is refused above 3000 counts (R ≈ 27 kΩ, about 4× this desk's normal
+300 used before. Measured: calibrating at 1559 gave threshold 2258, as the formula predicts. Calibration is refused above 3000 counts (R ≈ 27 kΩ, about 4× this desk's normal
 resistance, or roughly 1/8 of its light): the room is already dark, so that light cannot
 be the "normal" reference. A hand over the sensor reads about 3400, so calibrating while
 shaded is refused. (A first limit of 3500 could not be reached by hand, so it would
 never have caught this mistake.)
+
+**Sensitivity levels.** The ratio k is the user's choice, set with the second button
+(or `sens`). Each level clears halfway back, so the hysteresis band scales with it:
+
+| Level | Beeps | Dark at | Clear below | This desk (normal 1559): thr / clear |
+|---|---|---|---|---|
+| low | 1 | 3 × R_normal | 2 × R_normal | 2655 / 2258 |
+| medium (default) | 2 | 2 × R_normal | 1.5 × R_normal | 2258 / 1964 |
+| high | 3 | 1.5 × R_normal | 1.25 × R_normal | 1964 / 1779 |
+
+So the two buttons split the job: **calibration** answers "what is normal here?" (done
+once per location, like taring a kitchen scale), and **sensitivity** answers "how much
+darker should count as a problem?" (a personal preference). Neither needs numbers or a
+computer. The default normal light is 1800, which with medium gives the old default
+threshold of 2500. `thr N` still sets a threshold directly, as an override until the
+next calibration or sensitivity change.
+
+**Limitation found in testing.** The device cannot tell a dim room from a hand partly
+over the sensor. With the sensor half covered (2888, below the 3000 limit) `cal` was
+accepted, giving threshold 3387; afterwards covering the sensor (3100) no longer
+alerted. The limit only catches clearly dark calibrations; the user must still
+calibrate in their normal light.
 
 This makes the alert mean "much darker than normal **for this spot**". The other
 question, "is there enough light to read?" (guidelines: about 300–500 lux), needs
@@ -277,6 +301,7 @@ returns them to the rules above. The buzzer always follows the rules.
 | `EVENT,mute` | — | short press during ALERT or RECOVERING |
 | `EVENT,button` | — | short press otherwise |
 | `EVENT,calibrated,light=<n>,thr=<n>` | the reading used and the new dark threshold | long press (2 s) |
+| `EVENT,sensitivity,<low/medium/high>,thr=<n>` | new level and threshold | sensitivity button press |
 | `EVENT,cal_rejected,light=<n>` | too dark to calibrate, nothing changed | long press with reading > 3000 |
 | `EVENT,saved,ms=<n>` / `EVENT,save_failed,<code>` | settings written to flash, and how long both cores paused (or the error code) | 3 s after the last settings change |
 | `ACK <command> ...` | confirms a command and shows the new value | after a valid command |
@@ -287,14 +312,15 @@ returns them to the rules above. The buzzer always follows the rules.
 | Command | Argument | Effect | Reply |
 |---|---|---|---|
 | `help` | — | print the command list | `# commands: ...`, `ACK help` |
-| `status` | — | report state and settings | `ACK status state= problems= light= thr= clear= hot= cold= muted= leds= dropped=` |
+| `status` | — | report state and settings | `ACK status state= problems= light= normal= sens= thr= clear= hot= cold= muted= leds= dropped=` |
+| `sens` | `low`, `medium` or `high` | same as the sensitivity button | `ACK sens <level> thr= clear=` or `ERR sens needs low, medium or high` |
 | `red` / `green` | `on` or `off` | set the LED, switch LEDs to manual | `ACK red on (manual mode)` |
 | `auto` | — | LEDs follow the state machine again | `ACK auto` |
 | `beep` | — | 300 ms beep | `ACK beep` |
 | `mute` | — | mute the alert buzzer for 60 s | `ACK mute 60s` |
 | `cal` | — | same as a long press | `ACK cal light= thr= clear=` or `ERR cal: too dark ...` |
 | `thr` | 100–4000 | dark threshold (raw counts); clear level = thr − 300 | `ACK thr <n> clear=<n>` or `ERR thr needs a number 100-4000` |
-| `defaults` | — | thr 2500, hot 30, cold 18 (and saved) | `ACK defaults thr=2500 hot=30 cold=18` |
+| `defaults` | — | normal 1800, medium (thr 2500), hot 30, cold 18, and saved | `ACK defaults normal=1800 sens=medium thr=2500 hot=30 cold=18` |
 | `hot` | 15–50, and > cold + 2 | hot limit (°C) | `ACK hot <n>` or `ERR ...` |
 | `cold` | 0–35, and < hot − 2 | cold limit (°C) | `ACK cold <n>` or `ERR ...` |
 | anything else | | | `ERR unknown command '<word>' (type help)` |
@@ -307,8 +333,9 @@ saved in flash 3 s after the last change (`EVENT,saved`) and loaded at power-up.
 ### 6.4 Saved settings record
 
 The last 4 KB flash sector (offset 4 MB − 4 KB; the program ends at about 92 KB) holds
-one record: `magic` (`0x44534B31`, "DSK1"), `dark_threshold`, `dark_clear` (uint16),
-`hot_c`, `cold_c` (int16). At power-up the record is used only if the magic matches
+one record: `magic` (`0x44534B32`, "DSK2"), `light_baseline`, `dark_threshold`, `dark_clear`
+(uint16), `hot_c`, `cold_c` (int16), `sensitivity` (uint8). Changing the layout changes the
+magic number, so a record from an older firmware ("DSK1") is ignored instead of misread. At power-up the record is used only if the magic matches
 and every value passes the same range checks as a typed command; otherwise the
 defaults are kept. Erased flash reads `0xFF...`, so a new board simply starts with the
 defaults.
@@ -335,12 +362,12 @@ defaults.
 | Dwell | 5 s | `DWELL_MS` | instructor feedback; ignores a hand passing over the sensor |
 | Clear wait | 3 s | `CLEAR_MS` | stops the ADC dip during a buzzer beep from ending an alert |
 | Alarm pattern | 200 ms on per 1 s | `ms % 1000 < 200` | noticeable but not continuous |
-| Feedback beeps | 100 ms (press), 300 ms (`beep`), 400 ms (calibrated) | `beep()` | different lengths so the user can tell them apart |
+| Feedback beeps | 100 ms (press), 300 ms (`beep`), 400 ms (calibrated), 1 s (refused); 1–3 × 120 ms every 300 ms (sensitivity level) | `beep()`, `beep_count()` | different lengths so the user can tell them apart |
 | Mute | 60 s | `MUTE_MS` | time to fix the problem |
 | Command end by pause | 300 ms | `CMD_IDLE_MS` | VS Code Serial Monitor sends no line ending by default |
 | USB write timeout (core 1) | up to 500 ms | SDK `PICO_STDIO_USB_STDOUT_TIMEOUT_US` | the reason USB is on its own core |
 | Save delay | 3 s after the last settings change | `SAVE_DELAY_MS` | several quick changes cost one flash erase |
-| Flash save pause | ~50 ms typical (sector erase), both cores | `flash_safe_execute` | nothing may read flash while it is written; happens only after a settings change. Measured by `EVENT,saved,ms=`. Saving is the last step of the loop: when it ran earlier, one DATA line carried a time from before the pause (41477 instead of ≥ 41500), which showed the pause was at least 23 ms |
+| Flash save pause | **31 ms measured** (`EVENT,saved,ms=31`, twice), both cores | `flash_safe_execute` | nothing may read flash while it is written; happens only after a settings change. Measured by `EVENT,saved,ms=`. Saving is the last step of the loop: when it ran earlier, one DATA line carried a time from before the pause (41477 instead of ≥ 41500), which showed the pause was at least 23 ms |
 
 ---
 
@@ -360,7 +387,7 @@ defaults.
 | Loose wire after transport (happened at Milestone 1) | readings stuck or absent; per-part test programs in `tests/` | check wiring before a demo; run the matching test program | Yes (real incident) |
 | Board stuck in BOOTSEL (no COM port, an "RP2350" drive appears) | no serial port | no program is running: reflash with picotool | Yes (real incident) |
 | Power loss / reset | — | settings reload from flash | Yes (R14) |
-| Calibrating while it is dark | reading > 3000 at calibration | refuse: 1 s beep, `EVENT,cal_rejected`, settings unchanged | To test |
+| Calibrating while it is dark | reading > 3000 at calibration | refuse: 1 s beep, `EVENT,cal_rejected`, settings unchanged | Yes (`cal` at 3101 refused). A half-covered sensor (2888) is not caught: see §4.5 |
 | Saved record missing or damaged | magic number and range checks at power-up | use the defaults | New board: yes (starts with defaults). Damaged record: not tested |
 | Flash wear | — | save only 3 s after the last change; a sector lasts ~100,000 erases, so 50 changes a day is over 5 years | By design |
 | Power lost during a save | magic or ranges fail at next power-up | defaults | Not tested |
@@ -376,7 +403,7 @@ the fault-injection test (R9) and the dual-core build answering `status` with
 
 Still to do before the final review:
 
-1. Dual-core build: repeat the alert, mute and calibration tests (done on the single-core build), including the new ratio calibration, and the refusal above 3000. (Settings surviving a power cycle: done.)
+1. Sensitivity button (R15): wire it to GP2, step through the levels, check the beeps and `thr` values against §4.5, and that the level survives a power cycle. Mute on the dual-core build.
 2. Stress test the queues: keep the port open without reading (or send commands in a fast loop) and confirm the buzzer pattern stays regular while `dropped=` rises.
 3. Measure the core 0 loop time (toggle a spare GPIO, or record the longest pass).
 4. Compare `temp_c` with a reference thermometer and record the offset.

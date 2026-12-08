@@ -1,6 +1,7 @@
 // desk_monitor.c - Desk Environment Monitor, MVP (Milestone 2).
 //
-// Inputs : photoresistor (GP28), thermistor (GP27), button (GP3)
+// Inputs : photoresistor (GP28), thermistor (GP27), main button (GP3),
+//          sensitivity button (GP2)
 // Outputs: red LED (GP15), green LED (GP14), active buzzer via S8050 (GP16)
 // Comms  : Pico -> PC  "DATA,..." every 500 ms, "EVENT,..." when something happens
 //          PC -> Pico  text commands, one per line (type "help")
@@ -12,7 +13,7 @@
 //            commands from the PC, checks their spelling and range, and passes them
 //            to core 0 (cmd_queue).
 // The cores share no variables, only the two queues (the SDK protects each queue
-// with a lock), so they cannot corrupt each other's data. If the PC stops reading,
+// with a lock) and read-only tables, so they cannot corrupt each other's data. If the PC stops reading,
 // printf on core 1 can wait up to 0.5 s, but core 0 keeps running: when out_queue
 // is full, core 0 drops the line and counts it instead of waiting.
 //
@@ -20,10 +21,12 @@
 // sensor) must last DWELL_MS before the alert starts, and must be gone for CLEAR_MS
 // before the alert ends. Hysteresis stops the alert from flickering when a reading
 // sits right at a threshold.
-// Button: short press during an alert = mute the buzzer for 60 s.
-//         long press (2 s) = calibrate: "the light right now is normal". The dark
-//         threshold is set where the photoresistor's resistance has doubled, so the
-//         alert is equally sensitive wherever the desk is.
+// Main button: short press during an alert = mute the buzzer for 60 s.
+//              long press (2 s) = calibrate: "the light right now is normal". Done
+//              once per location, like taring a kitchen scale.
+// Sensitivity button: each press steps low -> medium -> high (1, 2, 3 beeps). "Dark"
+//              starts where the photoresistor's resistance has risen 3x, 2x or 1.5x
+//              above normal, so each level means the same wherever the desk is.
 // Settings are saved in flash 3 s after the last change and loaded at power-up.
 
 #include <math.h>
@@ -56,8 +59,6 @@
 // ---------------------------------------------------------------- thresholds
 #define LIGHT_HYST       300    // after "thr N": "dark" clears only below N - 300
 #define TEMP_HYST_C      1.0f   // "hot" clears only below hot - 1 C ("cold": above cold + 1 C)
-#define CAL_DARK_RATIO   2.0f   // calibration: dark when the LDR resistance doubles...
-#define CAL_CLEAR_RATIO  1.5f   // ...and clear again once it is back below 1.5x
 #define CAL_MAX_LIGHT    3000   // a reading above this (LDR > ~27 k, about 4x this desk's
                                 // normal resistance) is too dark to be "normal". A hand over
                                 // the sensor reads ~3400, so calibrating while shaded is refused.
@@ -77,13 +78,21 @@ typedef struct {
 // core 1 -> core 0: a command that is already spelled correctly and in range.
 typedef enum {
     CMD_STATUS, CMD_RED, CMD_GREEN, CMD_AUTO, CMD_BEEP, CMD_MUTE,
-    CMD_CAL, CMD_THR, CMD_HOT, CMD_COLD, CMD_DEFAULTS
+    CMD_CAL, CMD_THR, CMD_HOT, CMD_COLD, CMD_DEFAULTS, CMD_SENS
 } cmd_kind_t;
 
 typedef struct {
     cmd_kind_t kind;
-    long value;         // on/off (1/0) for red and green; the number for thr/hot/cold
+    long value;         // on/off (1/0) for red and green; the number for thr/hot/cold;
+                        // the level (0 low, 1 medium, 2 high) for sens
 } command_t;
+
+// Sensitivity levels for "dark": how far the LDR resistance must rise above its
+// calibrated (normal) value. Each level clears halfway back.
+#define SENS_COUNT 3
+static const char *SENS_NAME[SENS_COUNT]         = {"low", "medium", "high"};
+static const float SENS_DARK_RATIO[SENS_COUNT]  = {3.0f, 2.0f, 1.5f};
+static const float SENS_CLEAR_RATIO[SENS_COUNT] = {2.0f, 1.5f, 1.25f};
 
 static queue_t out_queue;   // core 0 adds, core 1 removes
 static queue_t cmd_queue;   // core 1 adds, core 0 removes
@@ -145,12 +154,15 @@ static moving_avg_t light_filter, temp_filter;
 typedef enum { STATE_NORMAL, STATE_PENDING, STATE_ALERT, STATE_RECOVERING } alert_state_t;
 static const char *STATE_NAME[] = {"NORMAL", "PENDING", "ALERT", "RECOVERING"};
 
-// Settings: changed by commands or by calibration, saved in flash.
-#define DEFAULT_DARK_THRESHOLD 2500
-#define DEFAULT_HOT_C          30
-#define DEFAULT_COLD_C         18
-static uint16_t dark_threshold = DEFAULT_DARK_THRESHOLD;          // light above this = dark (bigger raw = darker)
-static uint16_t dark_clear = DEFAULT_DARK_THRESHOLD - LIGHT_HYST; // "dark" ends below this
+// Settings: changed by the buttons or by commands, saved in flash.
+#define DEFAULT_BASELINE    1800         // with medium sensitivity this gives thr 2500, the old default
+#define DEFAULT_SENSITIVITY 1            // medium
+#define DEFAULT_HOT_C       30
+#define DEFAULT_COLD_C      18
+static uint16_t light_baseline = DEFAULT_BASELINE;   // "normal" light, set by calibration
+static int sensitivity = DEFAULT_SENSITIVITY;        // index into the SENS_ tables
+static uint16_t dark_threshold;          // light above this = dark (bigger raw = darker)
+static uint16_t dark_clear;              // "dark" ends below this
 static int hot_c  = DEFAULT_HOT_C;       // temperature above this = too hot
 static int cold_c = DEFAULT_COLD_C;      // temperature below this = too cold
 
@@ -177,8 +189,37 @@ static bool green_on = false;
 // Lines that could not be sent because out_queue was full (shown by "status").
 static uint32_t dropped_lines = 0;
 
+// Counted beeps (1, 2 or 3 to show the sensitivity level), played by the main loop.
+static int beeps_left = 0;
+static absolute_time_t next_beep_at;
+
 static void beep(uint32_t ms) { beep_until = make_timeout_time_ms(ms); }
+static void beep_count(int n) { beeps_left = n; next_beep_at = get_absolute_time(); }
 static bool is_muted(void) { return !time_reached(mute_until); }
+
+// ---------------------------------------------------------------- buttons
+// Both buttons go to GND with the internal pull-up (pressed = 0). A new state is
+// accepted only after the pin has been stable for DEBOUNCE_MS.
+typedef struct {
+    uint pin;
+    bool raw_prev;                  // last raw reading
+    bool down;                      // debounced state: true = pressed
+    absolute_time_t raw_changed;    // when the raw reading last changed
+} button_t;
+
+// True when the debounced state has just changed; the new state is in b->down.
+static bool button_changed(button_t *b, absolute_time_t now) {
+    bool raw = !gpio_get(b->pin);
+    if (raw != b->raw_prev) {
+        b->raw_prev = raw;
+        b->raw_changed = now;
+    }
+    if (raw != b->down && absolute_time_diff_us(b->raw_changed, now) >= DEBOUNCE_MS * 1000) {
+        b->down = raw;
+        return true;
+    }
+    return false;
+}
 
 // Core 0's printf: format one line and hand it to core 1. Never waits: if the
 // queue is full (the PC is not reading), the line is dropped and counted.
@@ -195,15 +236,18 @@ static void send(const char *fmt, ...) {
 // The settings live in the last 4 KB sector of the 4 MB flash. The program uses
 // only the first ~100 KB, so the settings survive power-off and reflashing.
 #define SETTINGS_OFFSET  (PICO_FLASH_SIZE_BYTES - FLASH_SECTOR_SIZE)
-#define SETTINGS_MAGIC   0x44534B31u    // "DSK1" marks a saved record; erased flash reads 0xFFFFFFFF
+#define SETTINGS_MAGIC   0x44534B32u    // "DSK2" marks a saved record of THIS layout; erased flash
+                                        // reads 0xFFFFFFFF and the older "DSK1" layout is ignored
 #define SAVE_DELAY_MS    3000           // save 3 s after the LAST change, not on every change
 
 typedef struct {
     uint32_t magic;
+    uint16_t light_baseline;
     uint16_t dark_threshold;
     uint16_t dark_clear;
     int16_t hot_c;
     int16_t cold_c;
+    uint8_t sensitivity;
 } saved_settings_t;
 
 static bool save_pending = false;
@@ -221,10 +265,13 @@ static void settings_changed(void) {
 static void load_settings(void) {
     const saved_settings_t *s = (const saved_settings_t *)(XIP_BASE + SETTINGS_OFFSET);
     if (s->magic != SETTINGS_MAGIC) return;              // nothing saved yet: keep the defaults
-    if (s->dark_threshold < 100 || s->dark_threshold > 4000 || s->dark_clear >= s->dark_threshold ||
+    if (s->light_baseline > CAL_MAX_LIGHT || s->sensitivity >= SENS_COUNT ||
+        s->dark_threshold < 100 || s->dark_threshold > 4000 || s->dark_clear >= s->dark_threshold ||
         s->hot_c < 15 || s->hot_c > 50 || s->cold_c < 0 || s->cold_c > 35 ||
         s->cold_c >= s->hot_c - 2) return;               // damaged record: keep the defaults
-    dark_threshold = s->dark_threshold;
+    light_baseline = s->light_baseline;
+    sensitivity = s->sensitivity;
+    dark_threshold = s->dark_threshold;                  // may be a manual "thr" value
     dark_clear = s->dark_clear;
     hot_c = s->hot_c;
     cold_c = s->cold_c;
@@ -241,8 +288,8 @@ static void write_settings_sector(void *page) {
 // the outputs keep their last value.
 static void save_settings(void) {
     static uint8_t page[FLASH_PAGE_SIZE];               // flash is written in 256-byte pages
-    saved_settings_t s = {SETTINGS_MAGIC, dark_threshold, dark_clear,
-                          (int16_t)hot_c, (int16_t)cold_c};
+    saved_settings_t s = {SETTINGS_MAGIC, light_baseline, dark_threshold, dark_clear,
+                          (int16_t)hot_c, (int16_t)cold_c, (uint8_t)sensitivity};
     memset(page, 0xFF, sizeof page);
     memcpy(page, &s, sizeof s);
     uint64_t t0 = time_us_64();
@@ -341,17 +388,31 @@ static uint16_t raw_at_ratio(uint16_t base_raw, float k) {
     return (uint16_t)(u * (ADC_MAX + 1));
 }
 
-// Long press or the "cal" command: the light right now counts as normal.
-// "Dark" = the LDR resistance has doubled, which is the same relative drop in
-// light wherever the desk is. A fixed offset (the old "+800") was not: in a dim
+// Set the dark threshold from the calibrated normal light and the sensitivity.
+// Medium: "dark" = the LDR resistance has doubled, which is the same relative drop
+// in light wherever the desk is. A fixed offset (the old "+800") was not: in a dim
 // room it needed a much bigger drop, because the divider is not linear.
+static void apply_sensitivity(void) {
+    dark_threshold = raw_at_ratio(light_baseline, SENS_DARK_RATIO[sensitivity]);
+    dark_clear = raw_at_ratio(light_baseline, SENS_CLEAR_RATIO[sensitivity]);
+}
+
+// Long press or the "cal" command: the light right now counts as normal.
 // Returns false (and changes nothing) if it is already too dark to be "normal".
 static bool calibrate(void) {
     if (light_avg > CAL_MAX_LIGHT) return false;
-    dark_threshold = raw_at_ratio(light_avg, CAL_DARK_RATIO);
-    dark_clear = raw_at_ratio(light_avg, CAL_CLEAR_RATIO);
+    light_baseline = light_avg;
+    apply_sensitivity();
     settings_changed();
     return true;
+}
+
+// Sensitivity button or the "sens" command.
+static void set_sensitivity(int level) {
+    sensitivity = level;
+    apply_sensitivity();
+    settings_changed();
+    beep_count(level + 1);              // 1 beep = low, 2 = medium, 3 = high
 }
 
 // Carry out one command from core 1. Spelling and number ranges were already
@@ -360,10 +421,11 @@ static bool calibrate(void) {
 static void apply_command(const command_t *cmd) {
     switch (cmd->kind) {
     case CMD_STATUS:
-        send("ACK status state=%s problems=%s light=%u thr=%u clear=%u hot=%d cold=%d muted=%d"
-             " leds=%s dropped=%lu",
-             STATE_NAME[state], problem_text(), light_avg, dark_threshold, dark_clear, hot_c,
-             cold_c, is_muted(), auto_mode ? "auto" : "manual", (unsigned long)dropped_lines);
+        send("ACK status state=%s problems=%s light=%u normal=%u sens=%s thr=%u clear=%u"
+             " hot=%d cold=%d muted=%d leds=%s dropped=%lu",
+             STATE_NAME[state], problem_text(), light_avg, light_baseline, SENS_NAME[sensitivity],
+             dark_threshold, dark_clear, hot_c, cold_c, is_muted(), auto_mode ? "auto" : "manual",
+             (unsigned long)dropped_lines);
         break;
     case CMD_RED:
     case CMD_GREEN:
@@ -391,19 +453,25 @@ static void apply_command(const command_t *cmd) {
             send("ERR cal: too dark to count as normal (light=%u, max %d)", light_avg, CAL_MAX_LIGHT);
         }
         break;
-    case CMD_THR:
+    case CMD_THR:                        // manual override, until the next cal or sens change
         dark_threshold = (uint16_t)cmd->value;
         dark_clear = (uint16_t)(cmd->value > LIGHT_HYST ? cmd->value - LIGHT_HYST : 0);
         settings_changed();
         send("ACK thr %u clear=%u", dark_threshold, dark_clear);
         break;
+    case CMD_SENS:
+        set_sensitivity((int)cmd->value);
+        send("ACK sens %s thr=%u clear=%u", SENS_NAME[sensitivity], dark_threshold, dark_clear);
+        break;
     case CMD_DEFAULTS:
-        dark_threshold = DEFAULT_DARK_THRESHOLD;
-        dark_clear = DEFAULT_DARK_THRESHOLD - LIGHT_HYST;
+        light_baseline = DEFAULT_BASELINE;
+        sensitivity = DEFAULT_SENSITIVITY;
+        apply_sensitivity();
         hot_c = DEFAULT_HOT_C;
         cold_c = DEFAULT_COLD_C;
         settings_changed();
-        send("ACK defaults thr=%u hot=%d cold=%d", dark_threshold, hot_c, cold_c);
+        send("ACK defaults normal=%u sens=%s thr=%u hot=%d cold=%d", light_baseline,
+             SENS_NAME[sensitivity], dark_threshold, hot_c, cold_c);
         break;
     case CMD_HOT:
         if (cmd->value > cold_c + 2) {
@@ -436,7 +504,7 @@ static void apply_command(const command_t *cmd) {
 
 static void print_help(void) {
     printf("# commands: help | status | red on|off | green on|off | auto | beep | mute | cal"
-           " | thr <100-4000> | hot <15-50> | cold <0-35> | defaults\n");
+           " | sens low|medium|high | thr <100-4000> | hot <15-50> | cold <0-35> | defaults\n");
 }
 
 // Turn text into a whole number. True only if the whole text is a number
@@ -480,6 +548,16 @@ static void parse_command(char *line) {
         cmd.kind = CMD_CAL;
     } else if (strcmp(word, "defaults") == 0) {
         cmd.kind = CMD_DEFAULTS;
+    } else if (strcmp(word, "sens") == 0) {
+        cmd.value = -1;
+        for (int i = 0; i < SENS_COUNT; i++) {
+            if (strcmp(arg, SENS_NAME[i]) == 0) cmd.value = i;
+        }
+        if (cmd.value < 0) {
+            printf("ERR sens needs low, medium or high\n");
+            return;
+        }
+        cmd.kind = CMD_SENS;
     } else if (strcmp(word, "thr") == 0) {
         if (!parse_int(arg, 100, 4000, &cmd.value)) {
             printf("ERR thr needs a number 100-4000\n");  // Bad value: keep the old setting.
@@ -581,9 +659,12 @@ int main(void) {
     adc_gpio_init(LIGHT_PIN);
     adc_gpio_init(TEMP_PIN);
 
-    gpio_init(BUTTON_PIN);
-    gpio_set_dir(BUTTON_PIN, GPIO_IN);
-    gpio_pull_up(BUTTON_PIN);
+    const uint inputs[] = {BUTTON_PIN, SENS_BUTTON_PIN};
+    for (int i = 0; i < 2; i++) {
+        gpio_init(inputs[i]);
+        gpio_set_dir(inputs[i], GPIO_IN);
+        gpio_pull_up(inputs[i]);
+    }
 
     const uint outputs[] = {RED_LED_PIN, GREEN_LED_PIN, BUZZER_PIN};
     for (int i = 0; i < 3; i++) {
@@ -592,7 +673,8 @@ int main(void) {
         gpio_put(outputs[i], 0);
     }
 
-    load_settings();                       // saved thresholds, or the defaults
+    apply_sensitivity();                   // thresholds from the default normal light...
+    load_settings();                       // ...unless saved settings exist
 
     // The queues must exist before core 1 starts using them.
     queue_init(&out_queue, sizeof(line_t), OUT_QUEUE_LEN);
@@ -602,23 +684,19 @@ int main(void) {
     absolute_time_t start = get_absolute_time();
     beep_until = mute_until = pending_since = clear_since = start;  // nothing beeping or muted
 
-    bool raw_prev = false, button_down = false, long_press_done = false;
-    absolute_time_t raw_changed = start, pressed_at = start;
+    button_t main_button = {.pin = BUTTON_PIN, .raw_changed = start};
+    button_t sens_button = {.pin = SENS_BUTTON_PIN, .raw_changed = start};
+    bool long_press_done = false;
+    absolute_time_t pressed_at = start;
     absolute_time_t next_sample = start, next_report = start;
 
     while (true) {
         absolute_time_t now = get_absolute_time();
         uint32_t ms = to_ms_since_boot(now);
 
-        // 1) Button: debounce (stable for 20 ms), then short press or long press.
-        bool raw = !gpio_get(BUTTON_PIN);
-        if (raw != raw_prev) {
-            raw_prev = raw;
-            raw_changed = now;
-        }
-        if (raw != button_down && absolute_time_diff_us(raw_changed, now) >= DEBOUNCE_MS * 1000) {
-            button_down = raw;
-            if (button_down) {                         // just pressed: start timing it
+        // 1) Main button: short press = mute during an alert, long press = calibrate.
+        if (button_changed(&main_button, now)) {
+            if (main_button.down) {                    // just pressed: start timing it
                 pressed_at = now;
                 long_press_done = false;
             } else if (!long_press_done) {             // released before 2 s: short press
@@ -631,7 +709,7 @@ int main(void) {
                 beep(BUTTON_BEEP_MS);
             }
         }
-        if (button_down && !long_press_done &&
+        if (main_button.down && !long_press_done &&
             absolute_time_diff_us(pressed_at, now) >= LONG_PRESS_MS * 1000) {
             long_press_done = true;                    // fires once, while still held
             if (calibrate()) {
@@ -641,6 +719,12 @@ int main(void) {
                 beep(1000);                            // long beep: refused, nothing changed
                 send("EVENT,cal_rejected,light=%u", light_avg);
             }
+        }
+
+        // 1b) Sensitivity button: each press steps low -> medium -> high -> low.
+        if (button_changed(&sens_button, now) && sens_button.down) {
+            set_sensitivity((sensitivity + 1) % SENS_COUNT);
+            send("EVENT,sensitivity,%s,thr=%u", SENS_NAME[sensitivity], dark_threshold);
         }
 
         // 2) Commands that core 1 has checked and passed on.
@@ -665,6 +749,11 @@ int main(void) {
             // Green: steady when normal, blinking while a problem waits out the dwell time.
             green_on = (state == STATE_NORMAL) || (state == STATE_PENDING && ms % 500 < 250);
         }
+        if (beeps_left > 0 && time_reached(next_beep_at)) {   // counted beeps: 120 ms on, 180 ms off
+            beep(120);
+            beeps_left--;
+            next_beep_at = make_timeout_time_ms(300);
+        }
         bool alarm_sound = (state == STATE_ALERT) && !is_muted() && ms % 1000 < 200;
         bool buzzing = alarm_sound || !time_reached(beep_until);
         gpio_put(RED_LED_PIN, red_on);
@@ -678,7 +767,7 @@ int main(void) {
             if (isnan(temp_c)) strcpy(temp_text, "NA");
             else snprintf(temp_text, sizeof temp_text, "%.1f", temp_c);
             send("DATA,%lu,%u,%u,%s,%d,%d,%d,%d,%s,%s", (unsigned long)ms, light_avg,
-                 temp_raw_avg, temp_text, button_down, red_on, green_on, buzzing,
+                 temp_raw_avg, temp_text, main_button.down, red_on, green_on, buzzing,
                  STATE_NAME[state], problem_text());
         }
 
