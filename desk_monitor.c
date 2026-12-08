@@ -5,6 +5,17 @@
 // Comms  : Pico -> PC  "DATA,..." every 500 ms, "EVENT,..." when something happens
 //          PC -> Pico  text commands, one per line (type "help")
 //
+// Two cores, connected by two queues:
+//   core 0 = the real-time job: button, sensors, filter, alert state machine, LEDs,
+//            buzzer. It owns every setting and never waits on the USB link.
+//   core 1 = the talking job: prints the lines core 0 sends (out_queue), and reads
+//            commands from the PC, checks their spelling and range, and passes them
+//            to core 0 (cmd_queue).
+// The cores share no variables, only the two queues (the SDK protects each queue
+// with a lock), so they cannot corrupt each other's data. If the PC stops reading,
+// printf on core 1 can wait up to 0.5 s, but core 0 keeps running: when out_queue
+// is full, core 0 drops the line and counts it instead of waiting.
+//
 // Alert logic: a problem (too dark, too hot, too cold, or a broken temperature
 // sensor) must last DWELL_MS before the alert starts, and must be gone for CLEAR_MS
 // before the alert ends. Hysteresis stops the alert from flickering when a reading
@@ -13,11 +24,14 @@
 //         long press (2 s) = calibrate: "the light right now is normal".
 
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "pico/stdlib.h"
 #include "pico/stdio_usb.h"
+#include "pico/multicore.h"
+#include "pico/util/queue.h"
 #include "hardware/adc.h"
 #include "pins.h"
 
@@ -40,6 +54,35 @@
 #define CAL_MARGIN       800    // calibration: dark threshold = normal light + 800
 #define TEMP_MIN_VALID_C -20.0f // temperatures outside this range are impossible on a desk:
 #define TEMP_MAX_VALID_C  80.0f // treat them as a sensor fault (shown as NA)
+
+// ---------------------------------------------------------------- queues between the cores
+#define LINE_LEN         128    // longest text line core 0 can send
+#define OUT_QUEUE_LEN    16     // lines waiting to be printed (16 x 128 bytes = 2 KB)
+#define CMD_QUEUE_LEN    8      // commands waiting for core 0
+
+// core 0 -> core 1: one finished text line, printed as it is.
+typedef struct {
+    char text[LINE_LEN];
+} line_t;
+
+// core 1 -> core 0: a command that is already spelled correctly and in range.
+typedef enum {
+    CMD_STATUS, CMD_RED, CMD_GREEN, CMD_AUTO, CMD_BEEP, CMD_MUTE,
+    CMD_CAL, CMD_THR, CMD_HOT, CMD_COLD
+} cmd_kind_t;
+
+typedef struct {
+    cmd_kind_t kind;
+    long value;         // on/off (1/0) for red and green; the number for thr/hot/cold
+} command_t;
+
+static queue_t out_queue;   // core 0 adds, core 1 removes
+static queue_t cmd_queue;   // core 1 adds, core 0 removes
+
+// =========================================================================
+// CORE 0: sensing, alert logic and outputs. Everything below, down to the
+// CORE 1 section, runs only on core 0.
+// =========================================================================
 
 // ---------------------------------------------------------------- sensors
 static uint16_t read_adc(uint gpio) {
@@ -89,7 +132,7 @@ static uint16_t avg_add(moving_avg_t *a, uint16_t x) {
 
 static moving_avg_t light_filter, temp_filter;
 
-// ---------------------------------------------------------------- shared state
+// ---------------------------------------------------------------- core 0 state
 typedef enum { STATE_NORMAL, STATE_PENDING, STATE_ALERT, STATE_RECOVERING } alert_state_t;
 static const char *STATE_NAME[] = {"NORMAL", "PENDING", "ALERT", "RECOVERING"};
 
@@ -118,8 +161,22 @@ static bool auto_mode = true;
 static bool red_on = false;
 static bool green_on = false;
 
+// Lines that could not be sent because out_queue was full (shown by "status").
+static uint32_t dropped_lines = 0;
+
 static void beep(uint32_t ms) { beep_until = make_timeout_time_ms(ms); }
 static bool is_muted(void) { return !time_reached(mute_until); }
+
+// Core 0's printf: format one line and hand it to core 1. Never waits: if the
+// queue is full (the PC is not reading), the line is dropped and counted.
+static void send(const char *fmt, ...) {
+    line_t line;
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(line.text, sizeof line.text, fmt, args);
+    va_end(args);
+    if (!queue_try_add(&out_queue, &line)) dropped_lines++;
+}
 
 // ---------------------------------------------------------------- alert logic
 // Each problem turns ON at its threshold, but only turns OFF after the reading
@@ -144,6 +201,7 @@ static void update_problems(void) {
 }
 
 // Text like "dark+hot" for the DATA and EVENT lines ("none" if nothing is wrong).
+// Uses one static buffer, which is safe because only core 0 calls it.
 static const char *problem_text(void) {
     static char text[32];
     text[0] = '\0';
@@ -175,7 +233,7 @@ static void update_state(absolute_time_t now) {
             state = STATE_NORMAL;        // it was only a short blip
         } else if (absolute_time_diff_us(pending_since, now) >= DWELL_MS * 1000) {
             state = STATE_ALERT;
-            printf("EVENT,alert,%s\n", problem_text());
+            send("EVENT,alert,%s", problem_text());
         }
         break;
     case STATE_ALERT:
@@ -190,7 +248,7 @@ static void update_state(absolute_time_t now) {
         } else if (absolute_time_diff_us(clear_since, now) >= CLEAR_MS * 1000) {
             state = STATE_NORMAL;
             mute_until = now;            // un-mute, so the next alert is heard
-            printf("EVENT,clear\n");
+            send("EVENT,clear");
         }
         break;
     default:                             // should never happen: fail safe and warn
@@ -207,7 +265,70 @@ static void calibrate(void) {
     dark_threshold = (uint16_t)thr;
 }
 
-// ---------------------------------------------------------------- commands
+// Carry out one command from core 1. Spelling and number ranges were already
+// checked there; checks that need the current settings (hot must stay above
+// cold) happen here, because only core 0 knows the settings.
+static void apply_command(const command_t *cmd) {
+    switch (cmd->kind) {
+    case CMD_STATUS:
+        send("ACK status state=%s problems=%s thr=%u hot=%d cold=%d muted=%d leds=%s dropped=%lu",
+             STATE_NAME[state], problem_text(), dark_threshold, hot_c, cold_c, is_muted(),
+             auto_mode ? "auto" : "manual", (unsigned long)dropped_lines);
+        break;
+    case CMD_RED:
+    case CMD_GREEN:
+        auto_mode = false;               // manual control overrides the automatic LED rule
+        if (cmd->kind == CMD_RED) red_on = cmd->value; else green_on = cmd->value;
+        send("ACK %s %s (manual mode)", cmd->kind == CMD_RED ? "red" : "green",
+             cmd->value ? "on" : "off");
+        break;
+    case CMD_AUTO:
+        auto_mode = true;
+        send("ACK auto");
+        break;
+    case CMD_BEEP:
+        beep(300);
+        send("ACK beep");
+        break;
+    case CMD_MUTE:
+        mute_until = make_timeout_time_ms(MUTE_MS);
+        send("ACK mute 60s");
+        break;
+    case CMD_CAL:
+        calibrate();
+        send("ACK cal thr=%u", dark_threshold);
+        break;
+    case CMD_THR:
+        dark_threshold = (uint16_t)cmd->value;
+        send("ACK thr %u", dark_threshold);
+        break;
+    case CMD_HOT:
+        if (cmd->value > cold_c + 2) {
+            hot_c = (int)cmd->value;
+            send("ACK hot %d", hot_c);
+        } else {
+            send("ERR hot must be above cold + 2 (cold is %d)", cold_c);
+        }
+        break;
+    case CMD_COLD:
+        if (cmd->value < hot_c - 2) {
+            cold_c = (int)cmd->value;
+            send("ACK cold %d", cold_c);
+        } else {
+            send("ERR cold must be below hot - 2 (hot is %d)", hot_c);
+        }
+        break;
+    default:
+        send("ERR internal: unknown command %d", (int)cmd->kind);
+        break;
+    }
+}
+
+// =========================================================================
+// CORE 1: USB text in and out. Uses printf and getchar; touches none of the
+// core 0 variables above, only the two queues.
+// =========================================================================
+
 static void print_help(void) {
     printf("# commands: help | status | red on|off | green on|off | auto | beep | mute | cal"
            " | thr <100-4000> | hot <15-50> | cold <0-35>\n");
@@ -223,63 +344,59 @@ static bool parse_int(const char *text, long lo, long hi, long *out) {
     return true;
 }
 
-static void handle_command(char *line) {
+// Turn one typed line into a command for core 0. Mistakes are answered here
+// with ERR and never reach core 0.
+static void parse_command(char *line) {
     for (char *p = line; *p; p++) {
         if (*p >= 'A' && *p <= 'Z') *p = (char)(*p - 'A' + 'a');
     }
     char word[16] = "", arg[16] = "";
     int n = sscanf(line, "%15s %15s", word, arg);
     if (n <= 0) return;  // Empty line.
-    long v;
 
+    command_t cmd = {0};
     if (strcmp(word, "help") == 0) {
-        print_help();
+        print_help();                    // needs no settings, so core 1 answers it alone
         printf("ACK help\n");
+        return;
     } else if (strcmp(word, "status") == 0) {
-        printf("ACK status state=%s problems=%s thr=%u hot=%d cold=%d muted=%d leds=%s\n",
-               STATE_NAME[state], problem_text(), dark_threshold, hot_c, cold_c, is_muted(),
-               auto_mode ? "auto" : "manual");
+        cmd.kind = CMD_STATUS;
     } else if ((strcmp(word, "red") == 0 || strcmp(word, "green") == 0) &&
                (strcmp(arg, "on") == 0 || strcmp(arg, "off") == 0)) {
-        auto_mode = false;  // Manual control overrides the automatic LED rule.
-        bool value = strcmp(arg, "on") == 0;
-        if (word[0] == 'r') red_on = value; else green_on = value;
-        printf("ACK %s %s (manual mode)\n", word, arg);
+        cmd.kind = (word[0] == 'r') ? CMD_RED : CMD_GREEN;
+        cmd.value = strcmp(arg, "on") == 0;
     } else if (strcmp(word, "auto") == 0) {
-        auto_mode = true;
-        printf("ACK auto\n");
+        cmd.kind = CMD_AUTO;
     } else if (strcmp(word, "beep") == 0) {
-        beep(300);
-        printf("ACK beep\n");
+        cmd.kind = CMD_BEEP;
     } else if (strcmp(word, "mute") == 0) {
-        mute_until = make_timeout_time_ms(MUTE_MS);
-        printf("ACK mute 60s\n");
+        cmd.kind = CMD_MUTE;
     } else if (strcmp(word, "cal") == 0) {
-        calibrate();
-        printf("ACK cal thr=%u\n", dark_threshold);
+        cmd.kind = CMD_CAL;
     } else if (strcmp(word, "thr") == 0) {
-        if (parse_int(arg, 100, 4000, &v)) {
-            dark_threshold = (uint16_t)v;
-            printf("ACK thr %u\n", dark_threshold);
-        } else {
+        if (!parse_int(arg, 100, 4000, &cmd.value)) {
             printf("ERR thr needs a number 100-4000\n");  // Bad value: keep the old setting.
+            return;
         }
+        cmd.kind = CMD_THR;
     } else if (strcmp(word, "hot") == 0) {
-        if (parse_int(arg, 15, 50, &v) && v > cold_c + 2) {
-            hot_c = (int)v;
-            printf("ACK hot %d\n", hot_c);
-        } else {
-            printf("ERR hot needs a number 15-50, above cold + 2\n");
+        if (!parse_int(arg, 15, 50, &cmd.value)) {
+            printf("ERR hot needs a number 15-50\n");
+            return;
         }
+        cmd.kind = CMD_HOT;
     } else if (strcmp(word, "cold") == 0) {
-        if (parse_int(arg, 0, 35, &v) && v < hot_c - 2) {
-            cold_c = (int)v;
-            printf("ACK cold %d\n", cold_c);
-        } else {
-            printf("ERR cold needs a number 0-35, below hot - 2\n");
+        if (!parse_int(arg, 0, 35, &cmd.value)) {
+            printf("ERR cold needs a number 0-35\n");
+            return;
         }
+        cmd.kind = CMD_COLD;
     } else {
         printf("ERR unknown command '%s' (type help)\n", word);
+        return;
+    }
+    if (!queue_try_add(&cmd_queue, &cmd)) {
+        printf("ERR busy, try again\n");  // core 0 has 8 commands waiting already
     }
 }
 
@@ -289,7 +406,7 @@ static void poll_usb_input(void) {
     static bool overflow = false;
     static absolute_time_t last_rx;
 
-    for (int i = 0; i < 64; i++) {  // Limit work per loop so the rest keeps running.
+    for (int i = 0; i < 64; i++) {  // Limit work per loop so printing keeps going too.
         int c = getchar_timeout_us(0);
         if (c == PICO_ERROR_TIMEOUT) {
             if ((len > 0 || overflow) &&
@@ -306,7 +423,7 @@ static void poll_usb_input(void) {
                 printf("ERR command too long\n");
             } else if (len > 0) {
                 buf[len] = '\0';
-                handle_command(buf);
+                parse_command(buf);
             }
             len = 0;
             overflow = false;
@@ -318,7 +435,34 @@ static void poll_usb_input(void) {
     }
 }
 
-// ---------------------------------------------------------------- main
+static void core1_main(void) {
+    bool banner_sent = false;
+    line_t line;
+    while (true) {
+        // Print the banner each time a terminal opens the port.
+        if (!stdio_usb_connected()) {
+            banner_sent = false;
+        } else if (!banner_sent) {
+            printf("# desk_monitor MVP (dual core)\n");
+            printf("# DATA,ms,light_avg,temp_raw_avg,temp_c,button,red,green,buzzer,state,problems\n");
+            print_help();
+            banner_sent = true;
+        }
+
+        // Print everything core 0 has sent. With no terminal open, printf
+        // throws the text away, so the queue still empties.
+        while (queue_try_remove(&out_queue, &line)) {
+            printf("%s\n", line.text);
+        }
+
+        poll_usb_input();
+        sleep_ms(1);
+    }
+}
+
+// =========================================================================
+// main: set up, start core 1, then run the core 0 loop.
+// =========================================================================
 int main(void) {
     stdio_init_all();
 
@@ -337,27 +481,21 @@ int main(void) {
         gpio_put(outputs[i], 0);
     }
 
+    // The queues must exist before core 1 starts using them.
+    queue_init(&out_queue, sizeof(line_t), OUT_QUEUE_LEN);
+    queue_init(&cmd_queue, sizeof(command_t), CMD_QUEUE_LEN);
+    multicore_launch_core1(core1_main);
+
     absolute_time_t start = get_absolute_time();
     beep_until = mute_until = pending_since = clear_since = start;  // nothing beeping or muted
 
     bool raw_prev = false, button_down = false, long_press_done = false;
     absolute_time_t raw_changed = start, pressed_at = start;
     absolute_time_t next_sample = start, next_report = start;
-    bool banner_sent = false;
 
     while (true) {
         absolute_time_t now = get_absolute_time();
         uint32_t ms = to_ms_since_boot(now);
-
-        // Print the banner each time a terminal opens the port.
-        if (!stdio_usb_connected()) {
-            banner_sent = false;
-        } else if (!banner_sent) {
-            printf("# desk_monitor MVP\n");
-            printf("# DATA,ms,light_avg,temp_raw_avg,temp_c,button,red,green,buzzer,state,problems\n");
-            print_help();
-            banner_sent = true;
-        }
 
         // 1) Button: debounce (stable for 20 ms), then short press or long press.
         bool raw = !gpio_get(BUTTON_PIN);
@@ -373,9 +511,9 @@ int main(void) {
             } else if (!long_press_done) {             // released before 2 s: short press
                 if (state == STATE_ALERT || state == STATE_RECOVERING) {
                     mute_until = make_timeout_time_ms(MUTE_MS);
-                    printf("EVENT,mute\n");
+                    send("EVENT,mute");
                 } else {
-                    printf("EVENT,button\n");
+                    send("EVENT,button");
                 }
                 beep(BUTTON_BEEP_MS);
             }
@@ -385,11 +523,14 @@ int main(void) {
             long_press_done = true;                    // fires once, while still held
             calibrate();
             beep(400);
-            printf("EVENT,calibrated,thr=%u\n", dark_threshold);
+            send("EVENT,calibrated,thr=%u", dark_threshold);
         }
 
-        // 2) Commands from the computer.
-        poll_usb_input();
+        // 2) Commands that core 1 has checked and passed on.
+        command_t cmd;
+        while (queue_try_remove(&cmd_queue, &cmd)) {
+            apply_command(&cmd);
+        }
 
         // 3) Sensors -> filter -> problems -> state machine, every SAMPLE_PERIOD_MS.
         if (time_reached(next_sample)) {
@@ -416,10 +557,12 @@ int main(void) {
         // 5) Report, every REPORT_PERIOD_MS (after the outputs, so DATA shows them as they are now).
         if (time_reached(next_report)) {
             next_report = delayed_by_ms(next_report, REPORT_PERIOD_MS);
-            printf("DATA,%lu,%u,%u,", (unsigned long)ms, light_avg, temp_raw_avg);
-            if (isnan(temp_c)) printf("NA,"); else printf("%.1f,", temp_c);
-            printf("%d,%d,%d,%d,%s,%s\n", button_down, red_on, green_on, buzzing,
-                   STATE_NAME[state], problem_text());
+            char temp_text[8];
+            if (isnan(temp_c)) strcpy(temp_text, "NA");
+            else snprintf(temp_text, sizeof temp_text, "%.1f", temp_c);
+            send("DATA,%lu,%u,%u,%s,%d,%d,%d,%d,%s,%s", (unsigned long)ms, light_avg,
+                 temp_raw_avg, temp_text, button_down, red_on, green_on, buzzing,
+                 STATE_NAME[state], problem_text());
         }
 
         sleep_ms(1);
