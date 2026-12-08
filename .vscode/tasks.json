@@ -37,7 +37,7 @@
             }
         },
         {
-            "label": "Flash desk_monitor (M1 demo)",
+            "label": "Flash desk_monitor",
             "type": "process",
             "dependsOn": "Compile Project",
             "command": "${env:USERPROFILE}/.pico-sdk/picotool/2.3.1/picotool/picotool.exe",

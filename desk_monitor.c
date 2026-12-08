@@ -6,8 +6,9 @@
 //          PC -> Pico  text commands, one per line (type "help")
 //
 // Alert logic: a problem (too dark, too hot, too cold, or a broken temperature
-// sensor) must last DWELL_MS before the alert starts. Hysteresis stops the alert
-// from flickering when a reading sits right at a threshold.
+// sensor) must last DWELL_MS before the alert starts, and must be gone for CLEAR_MS
+// before the alert ends. Hysteresis stops the alert from flickering when a reading
+// sits right at a threshold.
 // Button: short press during an alert = mute the buzzer for 60 s.
 //         long press (2 s) = calibrate: "the light right now is normal".
 
@@ -25,6 +26,7 @@
 #define REPORT_PERIOD_MS 500    // send one DATA line every 500 ms
 #define AVG_N            8      // moving average over the last 8 samples (0.8 s)
 #define DWELL_MS         5000   // a problem must last 5 s before the alert starts
+#define CLEAR_MS         3000   // ...and must be gone for 3 s before the alert ends
 #define MUTE_MS          60000  // a short press mutes the alert buzzer for 60 s
 #define LONG_PRESS_MS    2000   // hold the button 2 s to calibrate
 #define DEBOUNCE_MS      20
@@ -81,8 +83,8 @@ static uint16_t avg_add(moving_avg_t *a, uint16_t x) {
 static moving_avg_t light_filter, temp_filter;
 
 // ---------------------------------------------------------------- shared state
-typedef enum { STATE_NORMAL, STATE_PENDING, STATE_ALERT } alert_state_t;
-static const char *STATE_NAME[] = {"NORMAL", "PENDING", "ALERT"};
+typedef enum { STATE_NORMAL, STATE_PENDING, STATE_ALERT, STATE_RECOVERING } alert_state_t;
+static const char *STATE_NAME[] = {"NORMAL", "PENDING", "ALERT", "RECOVERING"};
 
 // Settings: changed by commands or by calibration.
 static uint16_t dark_threshold = 2500;   // light average above this = dark (bigger raw = darker)
@@ -100,6 +102,7 @@ static bool dark = false, hot = false, cold = false, temp_fault = false;
 // Alert state machine.
 static alert_state_t state = STATE_NORMAL;
 static absolute_time_t pending_since;    // when the current problem started
+static absolute_time_t clear_since;      // when the problem went away during an alert
 static absolute_time_t mute_until;       // alert buzzer is muted while now < mute_until
 static absolute_time_t beep_until;       // short feedback beep while now < beep_until
 
@@ -147,8 +150,10 @@ static const char *problem_text(void) {
     return text;
 }
 
-// NORMAL -> PENDING when a problem appears; PENDING -> ALERT if it lasts DWELL_MS;
-// back to NORMAL as soon as the problem is gone.
+// NORMAL -> PENDING when a problem appears; PENDING -> ALERT if it lasts DWELL_MS.
+// ALERT -> RECOVERING when the problem goes away; RECOVERING -> NORMAL only if it
+// stays away for CLEAR_MS. One short low reading (for example, the ADC shifting
+// while the buzzer draws current) therefore cannot end the alert.
 static void update_state(absolute_time_t now) {
     bool problem = dark || hot || cold || temp_fault;
     switch (state) {
@@ -168,6 +173,14 @@ static void update_state(absolute_time_t now) {
         break;
     case STATE_ALERT:
         if (!problem) {
+            state = STATE_RECOVERING;
+            clear_since = now;
+        }
+        break;
+    case STATE_RECOVERING:
+        if (problem) {
+            state = STATE_ALERT;         // it came back: still the same alert
+        } else if (absolute_time_diff_us(clear_since, now) >= CLEAR_MS * 1000) {
             state = STATE_NORMAL;
             mute_until = now;            // un-mute, so the next alert is heard
             printf("EVENT,clear\n");
@@ -318,7 +331,7 @@ int main(void) {
     }
 
     absolute_time_t start = get_absolute_time();
-    beep_until = mute_until = pending_since = start;   // nothing beeping or muted at start
+    beep_until = mute_until = pending_since = clear_since = start;  // nothing beeping or muted
 
     bool raw_prev = false, button_down = false, long_press_done = false;
     absolute_time_t raw_changed = start, pressed_at = start;
@@ -351,7 +364,7 @@ int main(void) {
                 pressed_at = now;
                 long_press_done = false;
             } else if (!long_press_done) {             // released before 2 s: short press
-                if (state == STATE_ALERT) {
+                if (state == STATE_ALERT || state == STATE_RECOVERING) {
                     mute_until = make_timeout_time_ms(MUTE_MS);
                     printf("EVENT,mute\n");
                 } else {
@@ -383,7 +396,7 @@ int main(void) {
 
         // 4) Outputs.
         if (auto_mode) {
-            red_on = (state == STATE_ALERT);
+            red_on = (state == STATE_ALERT || state == STATE_RECOVERING);
             // Green: steady when normal, blinking while a problem waits out the dwell time.
             green_on = (state == STATE_NORMAL) || (state == STATE_PENDING && ms % 500 < 250);
         }
