@@ -38,6 +38,8 @@
 #define LIGHT_HYST       300    // raw counts: "dark" clears only below threshold - 300
 #define TEMP_HYST_C      1.0f   // "hot" clears only below hot - 1 C ("cold": above cold + 1 C)
 #define CAL_MARGIN       800    // calibration: dark threshold = normal light + 800
+#define TEMP_MIN_VALID_C -20.0f // temperatures outside this range are impossible on a desk:
+#define TEMP_MAX_VALID_C  80.0f // treat them as a sensor fault (shown as NA)
 
 // ---------------------------------------------------------------- sensors
 static uint16_t read_adc(uint gpio) {
@@ -54,8 +56,13 @@ static float ntc_celsius(uint16_t raw) {
     // means Wire missing or shorted.
     float u = raw / (float)(ADC_MAX + 1);
     float r_ntc = 10000.0f * u / (1.0f - u);
-    return 1.0f / (1.0f / 298.15f + logf(r_ntc / 10000.0f) / 3950.0f) - 273.15f;
+    float t = 1.0f / (1.0f / 298.15f + logf(r_ntc / 10000.0f) / 3950.0f) - 273.15f;
     // Kelvin - 273 = Celsius 1/T = 1/T₀ + ln(R/R₀)/B
+    if (t < TEMP_MIN_VALID_C || t > TEMP_MAX_VALID_C) return NAN;
+    // A desk is never below -20 C or above 80 C, so such a result means a wiring
+    // fault. Testing showed a disconnected 10k resistor reads about 40-170 counts
+    // (130-185 C), not 0, so checking the raw value alone was not enough.
+    return t;
 }
 
 // ---------------------------------------------------------------- moving average
