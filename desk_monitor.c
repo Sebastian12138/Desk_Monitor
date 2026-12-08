@@ -58,7 +58,9 @@
 #define TEMP_HYST_C      1.0f   // "hot" clears only below hot - 1 C ("cold": above cold + 1 C)
 #define CAL_DARK_RATIO   2.0f   // calibration: dark when the LDR resistance doubles...
 #define CAL_CLEAR_RATIO  1.5f   // ...and clear again once it is back below 1.5x
-#define CAL_MAX_LIGHT    3500   // a reading above this (LDR > ~59 k) is too dark to be "normal"
+#define CAL_MAX_LIGHT    3000   // a reading above this (LDR > ~27 k, about 4x this desk's
+                                // normal resistance) is too dark to be "normal". A hand over
+                                // the sensor reads ~3400, so calibrating while shaded is refused.
 #define TEMP_MIN_VALID_C -20.0f // temperatures outside this range are impossible on a desk:
 #define TEMP_MAX_VALID_C  80.0f // treat them as a sensor fault (shown as NA)
 
@@ -243,8 +245,10 @@ static void save_settings(void) {
                           (int16_t)hot_c, (int16_t)cold_c};
     memset(page, 0xFF, sizeof page);
     memcpy(page, &s, sizeof s);
+    uint64_t t0 = time_us_64();
     int rc = flash_safe_execute(write_settings_sector, page, 100);
-    if (rc == PICO_OK) send("EVENT,saved");
+    uint32_t took_ms = (uint32_t)((time_us_64() - t0) / 1000);   // how long both cores paused
+    if (rc == PICO_OK) send("EVENT,saved,ms=%lu", (unsigned long)took_ms);
     else send("EVENT,save_failed,%d", rc);
 }
 
@@ -645,12 +649,6 @@ int main(void) {
             apply_command(&cmd);
         }
 
-        // 2b) Save the settings once they have stopped changing for 3 s.
-        if (save_pending && time_reached(save_at)) {
-            save_pending = false;
-            save_settings();
-        }
-
         // 3) Sensors -> filter -> problems -> state machine, every SAMPLE_PERIOD_MS.
         if (time_reached(next_sample)) {
             next_sample = delayed_by_ms(next_sample, SAMPLE_PERIOD_MS);
@@ -682,6 +680,15 @@ int main(void) {
             send("DATA,%lu,%u,%u,%s,%d,%d,%d,%d,%s,%s", (unsigned long)ms, light_avg,
                  temp_raw_avg, temp_text, button_down, red_on, green_on, buzzing,
                  STATE_NAME[state], problem_text());
+        }
+
+        // 6) Save the settings once they have stopped changing for 3 s. This is the
+        // last step on purpose: the save pauses the loop, and the next pass then
+        // starts with a fresh "now". (When it ran before step 5, one DATA line
+        // carried a time from before the pause: 41477 instead of >= 41500.)
+        if (save_pending && time_reached(save_at)) {
+            save_pending = false;
+            save_settings();
         }
 
         sleep_ms(1);
